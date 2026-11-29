@@ -62,6 +62,8 @@ android {
 dependencies {
     // FileProvider only: hands the downloaded update APK to Android's installer.
     implementation("androidx.core:core:1.13.1")
+    // QR pairing (0.6.0): ZXing embedded scanner, no Google Play services. 4.3.0 = newest stable (minSdk 24).
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 }
 
 chaquopy {
