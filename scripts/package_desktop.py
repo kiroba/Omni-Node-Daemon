@@ -23,6 +23,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = {"windows": "omni-node-windows-x64.zip", "linux": "omni-node-linux.tar.gz", "macos": "omni-node-macos.tar.gz"}
+# Scan a code (desktop camera QR, Node 0.6.1): offline, open source (Apache-2.0), exact pins.
+CAMERA_PKGS = "opencv-python-headless==4.10.0.84 numpy==2.1.3"
 ENTRY = ["omni_live_daemon_server", "omni_node_desktop", "omni_node_words", "omni_node_core"]
 
 README_WINDOWS = (
@@ -47,6 +49,8 @@ PY="$(command -v python3.12 || command -v python3 || command -v python)"
 if [ -z "$PY" ]; then echo "Python 3.12 is needed: see README.txt" >&2; exit 1; fi
 "$PY" -c "import cryptography" 2>/dev/null || "$PY" -m pip install --user --quiet cryptography || true
 "$PY" -c "import pystray, PIL" 2>/dev/null || "$PY" -m pip install --user --quiet pystray pillow 2>/dev/null || true
+# Scan a code (0.6.1): offline OpenCV, pinned. Without it the button just isn't shown.
+"$PY" -c "import cv2" 2>/dev/null || "$PY" -m pip install --user --quiet {cam} 2>/dev/null || true
 exec "$PY" omni_node_desktop.py "$@"
 """
 
@@ -92,11 +96,12 @@ def main(argv=None) -> int:
         shutil.copy(src / "omni_node_desktop.pyw", stage / "Omni Node.pyw")
         (stage / "Start Omni Node.cmd").write_text(
             '@echo off\r\ncd /d "%~dp0"\r\npy -3 -m pip install --user --quiet cryptography pystray pillow\r\n'
+            f'py -3 -m pip install --user --quiet {CAMERA_PKGS}\r\n'
             'start "" pyw -3 "Omni Node.pyw"\r\n', encoding="ascii")
         (stage / "README.txt").write_text(README_WINDOWS.format(v=version), encoding="utf-8")
     else:
         sh = stage / "start-omni-node.sh"
-        sh.write_text(START_SH, encoding="utf-8")
+        sh.write_text(START_SH.replace("{cam}", CAMERA_PKGS), encoding="utf-8")
         sh.chmod(0o755)
         (stage / "README.txt").write_text(
             README_UNIX.format(os="macOS" if a.platform == "macos" else "Linux", v=version, os_hint=OS_HINT[a.platform]),

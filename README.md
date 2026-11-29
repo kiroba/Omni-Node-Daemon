@@ -42,6 +42,11 @@ proven phone → desktop; phone inbound still 0 events).
   Scan a code opens the camera (asked only when tapped; denied falls back to Enter a code) and pairs
   through the same path as pasted text. ZXing embedded scanner, no Google Play services.
 
+- **Scan a code on the desktop (0.6.1):** the laptop reads a phone's pairing QR with its camera. The camera
+  opens only when Scan a code is clicked and closes on a read, Cancel, 60 s, or when the app loses focus.
+  Nothing is recorded or logged. Uses OpenCV (`opencv-python-headless==4.10.0.84`, offline, Apache-2.0), installed by the launcher.
+
+
 - **Game match results (0.5.2, needs daemon v8.28.0):** the embedded daemon takes finished matches
   from Omni games (first: Plaza Brawler) on loopback `POST :5000/api/games/match` (Omni Node token
   required, like every app call) and lists them on `GET /api/games/matches`. Results are signed
