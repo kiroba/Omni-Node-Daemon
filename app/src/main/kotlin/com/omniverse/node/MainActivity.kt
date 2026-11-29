@@ -8,6 +8,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -24,7 +25,9 @@ import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
+import android.view.WindowManager
 import android.widget.Button
+import android.widget.ImageView
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -32,6 +35,10 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import com.journeyapps.barcodescanner.ScanOptions
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -79,6 +86,8 @@ class MainActivity : Activity() {
     private lateinit var offerCode: TextView
     private lateinit var offerExpiry: TextView
     private lateinit var offerText: TextView
+    private lateinit var offerQr: ImageView
+    private var qrDrawn: String? = null
     private lateinit var pairedBox: LinearLayout
     private lateinit var encTitle: TextView
     private lateinit var encHint: TextView
@@ -240,6 +249,7 @@ class MainActivity : Activity() {
         val pairButtons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         pairButtons.addView(button(w("PAIR_SHOW")) { act("pair_offer") }, weight())
         pairButtons.addView(button(w("PAIR_ENTER")) { enterPairCodeDialog() }, weight())
+        if (w("PAIR_SCAN").isNotEmpty()) pairButtons.addView(button(w("PAIR_SCAN")) { scanPairCode() }, weight())
         root.addView(pairButtons, full().apply { topMargin = pad / 3 })
         offerCard = card().apply { visibility = View.GONE }
         offerCode = text("", 34f, c("text"), bold = true).apply { typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) }
@@ -251,6 +261,8 @@ class MainActivity : Activity() {
         }
         offerCard.addView(offerCode)
         offerCard.addView(offerExpiry)
+        offerQr = ImageView(this).apply { setPadding(0, pad / 3, 0, 0); visibility = View.GONE }
+        offerCard.addView(offerQr, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         offerCard.addView(text(w("PAIR_CODE_HOWTO"), 13f, c("text_2")).apply { setPadding(0, pad / 4, 0, 0) })
         offerCard.addView(offerText)
         offerCard.addView(text(w("PAIR_TEXT_WARNING"), 12f, c("text_3")))
@@ -410,10 +422,22 @@ class MainActivity : Activity() {
         if (o != null) {
             offerCode.text = o.optString("code")
             offerExpiry.text = o.optString("expiry")
-            offerText.text = o.optString("payload")
+            val payload = o.optString("payload")
+            offerText.text = payload
+            if (qrDrawn != payload) {
+                qrDrawn = payload
+                val bmp = qrBitmap(payload)
+                offerQr.setImageBitmap(bmp)
+                offerQr.visibility = if (bmp == null) View.GONE else View.VISIBLE
+            }
+            // The code card carries the mesh key: keep it out of screenshots, recents and casting.
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
             offerCard.visibility = View.VISIBLE
         } else {
             offerCard.visibility = View.GONE
+            offerQr.setImageBitmap(null)
+            qrDrawn = null
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         }
         pairedBox.removeAllViews()
         val paired = pr.optJSONArray("paired") ?: JSONArray()
@@ -566,6 +590,49 @@ class MainActivity : Activity() {
             toast(w("PAIR_LOOKING"))
             act("pair_accept", JSONObject().put("text", it))
         }
+    }
+
+    /** The pairing text as a QR bitmap (ZXing core). Never logged. */
+    private fun qrBitmap(text: String): Bitmap? {
+        if (text.isEmpty()) return null
+        return try {
+            val m = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 0, 0, mapOf(EncodeHintType.MARGIN to 2))
+            val cell = maxOf(3, (220 * resources.displayMetrics.density).toInt() / m.width)
+            val size = m.width * cell
+            val px = IntArray(size * size)
+            for (y in 0 until size) for (x in 0 until size)
+                px[y * size + x] = if (m.get(x / cell, y / cell)) Color.BLACK else Color.WHITE
+            Bitmap.createBitmap(px, size, size, Bitmap.Config.RGB_565)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** Scan a code: the camera is asked for only here. Denied -> Enter a code. */
+    private fun scanPairCode() {
+        if (!state.getJSONObject("network").optBoolean("on")) { toast(w("NETWORK_FIRST")); return }
+        if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) startScanner()
+        else requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
+    }
+
+    private fun startScanner() {
+        val opts = ScanOptions()
+            .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            .setPrompt(w("PAIR_SCAN_PROMPT"))
+            .setBeepEnabled(false)
+            .setOrientationLocked(false)
+        try {
+            startActivityForResult(opts.createScanIntent(this), REQ_SCAN)
+        } catch (_: Exception) {
+            enterPairCodeDialog()
+        }
+    }
+
+    private fun scanned(text: String?) {
+        if (text.isNullOrEmpty()) return                       // backed out of the camera
+        if (!text.startsWith(PAIR_SCHEME)) { toast(w("PAIR_SCAN_NOT_OMNI")); return }
+        toast(w("PAIR_LOOKING"))
+        act("pair_accept", JSONObject().put("text", text))
     }
 
     private fun removePaired(p: JSONObject) = confirm(w("PAIR_REMOVE"), p.optString("confirm"), w("PAIR_REMOVE")) {
@@ -790,6 +857,10 @@ class MainActivity : Activity() {
             return
         }
         if (requestCode == REQ_UNLOCK && resultCode == RESULT_OK) pendingToken?.let { showToken(it) }
+        if (requestCode == REQ_SCAN) {
+            scanned(if (resultCode == RESULT_OK) data?.getStringExtra("SCAN_RESULT") else null)
+            return
+        }
         pendingToken = null
     }
 
@@ -839,6 +910,15 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         // The node runs either way; without the permission the status just isn't in the shade.
         if (requestCode == REQ_RADIOS) { OmniDaemonService.radiosChanged(this); return }
+        if (requestCode == REQ_CAMERA) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) startScanner()
+            else {
+                // "Don't ask again" (no rationale left): say why the camera won't open, then the typed path.
+                if (!shouldShowRequestPermissionRationale(Manifest.permission.CAMERA)) toast(w("PAIR_CAMERA_OFF"))
+                enterPairCodeDialog()
+            }
+            return
+        }
         afterPermissions?.invoke()
         afterPermissions = null
     }
@@ -868,5 +948,8 @@ class MainActivity : Activity() {
         private const val REQ_UNLOCK = 7
         private const val REQ_RADIOS = 8
         private const val REQ_ALLOW_INSTALL = 9
+        private const val REQ_CAMERA = 10
+        private const val REQ_SCAN = 11
+        private const val PAIR_SCHEME = "omni://pair?"
     }
 }

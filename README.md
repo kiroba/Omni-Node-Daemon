@@ -36,7 +36,11 @@ proven phone → desktop; phone inbound still 0 events).
   the paired devices (tap one to remove it) and a Quiet mode line. Once paired, the node's beacons
   carry only a rotating token and `:5005` stays silent for anyone who isn't paired. Unpaired phones
   behave as before. The daemon side is documented in Omni-Daemon `Admin/docs/QUIET_MESH.md`. No QR
-  drawing on the phone yet (no QR library in the app); the desktop draws one when `qrcode` is installed.
+  drawing on the phone before 0.6.0; the desktop draws one when `qrcode` is installed.
+
+- **Pair by QR (0.6.0):** Show a code also draws the QR (screen kept out of screenshots while it shows);
+  Scan a code opens the camera (asked only when tapped; denied falls back to Enter a code) and pairs
+  through the same path as pasted text. ZXing embedded scanner, no Google Play services.
 
 - **Game match results (0.5.2, needs daemon v8.28.0):** the embedded daemon takes finished matches
   from Omni games (first: Plaza Brawler) on loopback `POST :5000/api/games/match` (Omni Node token
@@ -93,5 +97,4 @@ Actions > build > Run workflow, optionally with a daemon tag.
 - The two-phone field test (the gate before any Omni-Hub merge): two phones introducing over
   BLE and pairing on one Wi-Fi is still unproven — desktop ↔ phone sync is proven (Nov 14,
   2026), phone ↔ phone is not yet.
-- Scanning a pairing QR code with the camera (paste the pairing text for now).
 - Release signing / developer registration (limited-distribution account).
