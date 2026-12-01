@@ -173,6 +173,9 @@ jobs:
           python -m pip install --quiet cryptography
           python -m pip install --quiet opencv-python-headless==4.10.0.84 numpy==2.1.3
           python -c "import cv2, omni_node_camera as M; assert M.available(); print('camera lib ok', cv2.__version__)"
+          # Show a code must draw the QR: install exactly what the launcher installs, then a missing qrcode fails here.
+          python -m pip install --quiet "$(python ../scripts/package_desktop.py qr-pkgs)"
+          python -c "import omni_node_desktop as D; m = D.qr_matrix('omni://pair?p=ci-smoke-not-a-secret'); assert m and len(m) >= 21 and all(len(r) == len(m) for r in m), 'qr_matrix returned no QR (is qrcode installed?)'; print('qr draw ok,', len(m), 'modules')"
           python -c "import omni_node_desktop, omni_node_core as C; v = C.node_version(); assert v == open('NODE_VERSION').read().strip() == '${{ needs.resolve.outputs.version }}', v; print('ui import ok, Omni Node', v)"
           python omni_live_daemon_server.py > d.log 2> d.err &
           PID=$!
