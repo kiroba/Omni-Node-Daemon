@@ -45,6 +45,8 @@ proven phone → desktop; phone inbound still 0 events).
 - **Scan a code on the desktop (0.6.1):** the laptop reads a phone's pairing QR with its camera. The camera
   opens only when Scan a code is clicked and closes on a read, Cancel, 60 s, or when the app loses focus.
   Nothing is recorded or logged. Uses OpenCV (`opencv-python-headless==4.10.0.84`, offline, Apache-2.0), installed by the launcher.
+- **Desktop draws the QR (0.6.2):** the launchers now install `qrcode==8.2` (pure Python, offline), so Show a code on the
+  laptop draws a QR the phone can scan. Before 0.6.2 nothing installed it, and the QR stayed hidden.
 
 
 - **Game match results (0.5.2, needs daemon v8.28.0):** the embedded daemon takes finished matches
