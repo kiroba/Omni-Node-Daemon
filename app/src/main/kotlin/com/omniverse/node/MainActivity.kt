@@ -42,7 +42,9 @@ import com.journeyapps.barcodescanner.ScanOptions
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 /**
  * The Omni Node screen: a thin Android shell around the shared core (omni_node_core through
@@ -117,7 +119,7 @@ class MainActivity : Activity() {
             addView(root)
         })
         load(refresh = false)
-        updates.execute { AppUpdate.clearCache(this) }          // an earlier download is installed or unwanted
+        submit(updates) { AppUpdate.clearCache(this) }          // an earlier download is installed or unwanted
         quietUpdateCheck()
     }
 
@@ -132,11 +134,21 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        ui.removeCallbacksAndMessages(null)   // results of work still running must not reach a dead screen
         reads.shutdownNow()
         acts.shutdownNow()
         downloadCancelled = true
         updates.shutdownNow()
         super.onDestroy()
+    }
+
+    private val gone get() = isFinishing || isDestroyed
+
+    /** Run off the main thread. After onDestroy the executors are shut down: a late callback from the
+     *  old screen (a 45 s pair answer after the scanner or a rotation recreated it) is dropped, not a crash. */
+    private fun submit(ex: ExecutorService, task: () -> Unit): Boolean {
+        if (gone || ex.isShutdown) return false
+        return try { ex.execute(task); true } catch (_: RejectedExecutionException) { false }
     }
 
     private val refresh = object : Runnable {
@@ -148,15 +160,17 @@ class MainActivity : Activity() {
 
     /** Off the main thread: ask the core for the screen, then paint it. */
     private fun load(refresh: Boolean) {
-        if (reading) return
+        if (reading || gone) return
         reading = true
-        reads.execute {
+        val queued = submit(reads) {
             val s = try { NodeCore.state(this, refresh) } catch (t: Throwable) { JSONObject().put("error", t.toString()) }
             ui.post {
                 reading = false
+                if (gone) return@post
                 if (s.has("error")) showError(s.optString("error")) else render(s)
             }
         }
+        if (!queued) reading = false
     }
 
     private fun showError(text: String) {
@@ -505,9 +519,10 @@ class MainActivity : Activity() {
     // ---- actions: the core decides; this applies the Android effects ----
 
     private fun act(action: String, args: JSONObject = JSONObject(), after: ((JSONObject) -> Unit)? = null) {
-        acts.execute {
+        submit(acts) {
             val r = try { NodeCore.act(this, action, args) } catch (t: Throwable) { JSONObject().put("toast", t.toString()) }
             ui.post {
+                if (gone) return@post
                 applyResult(r)
                 after?.invoke(r)
                 load(refresh = false)
@@ -661,7 +676,7 @@ class MainActivity : Activity() {
     private fun quietUpdateCheck() {
         if (!NodePrefs.updateCheckDue(this)) return
         NodePrefs.setUpdateChecked(this)
-        updates.execute {
+        submit(updates) {
             val r = AppUpdate.check(this)
             ui.post {
                 if (r.optBoolean("ok") && r.optBoolean("newer")) toast(r.optString("line"))
@@ -675,7 +690,7 @@ class MainActivity : Activity() {
         if (updateBusy) return
         updateBusy = true
         if (built) updateLine.text = w("UPDATE_CHECKING")
-        updates.execute {
+        submit(updates) {
             val r = AppUpdate.check(this)
             ui.post {
                 updateBusy = false
@@ -724,7 +739,7 @@ class MainActivity : Activity() {
             .setNegativeButton(w("CANCEL")) { _, _ -> downloadCancelled = true }
             .show()
         fun close() { try { if (!isFinishing && !isDestroyed) dlg.dismiss() } catch (_: Exception) {} }
-        updates.execute {
+        submit(updates) {
             try {
                 val apk = AppUpdate.download(this, r.optString("apk_url"), latest, r.optLong("size"), { downloadCancelled }) { done, total ->
                     ui.post {
