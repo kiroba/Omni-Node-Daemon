@@ -41,6 +41,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelUuid
+import com.chaquo.python.Python
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -65,6 +66,14 @@ import java.util.concurrent.Executors
  *   it stopped instead of vanishing.
  * - Wi-Fi Aware: publish + subscribe "omniverse", info {"h": key, "p": port}; on Android 10+ a
  *   PSK data path gives the peer's IPv6 address, which is handed to the daemon.
+ * - BLE encounters (Node 0.6.6, daemon 8.35+): while the person has "Meet people nearby" on, a SECOND,
+ *   non-connectable advertisement on UUID 0xFFA3 carries only the daemon's rotating encounter id
+ *   (0x01 + 16 random bytes, rotating every 15 min; no key bytes, node id or name). The scanner also
+ *   listens for 0xFFA3 and hands the raw values to the daemon (omni_node_entry.ble_enc_report_json ->
+ *   POST /api/encounters/ble/sightings), which finishes the meeting over whatever transport reaches
+ *   the peer. What to advertise, and whether to at all, comes from omni_node_entry.ble_enc_advert_json
+ *   on every tick, so turning encounters off stops this advertisement within one tick. No Bluetooth
+ *   address is ever kept, logged or handed on.
  * Every radio peer with an address is re-posted to loopback POST /api/sync/peers every 60 s (the daemon
  * forgets radio peers after 120 s), with the local token. The fresh BLE sightings go to the daemon too
  * (POST /api/ble/nearby, daemon 8.32+): the daemon's BLE registry is what node-health "ble" reads, and
@@ -77,6 +86,8 @@ class NodeRadio(private val context: Context) {
 
     companion object {
         private val SERVICE_UUID = ParcelUuid(UUID.fromString("0000FFA0-0000-1000-8000-00805F9B34FB"))
+        private val ENC_SERVICE_UUID = ParcelUuid(UUID.fromString("0000FFA3-0000-1000-8000-00805F9B34FB"))
+        private const val ENC_FRESH_MS = 90_000L
         private val INTRO_SERVICE_UUID = UUID.fromString("0000FFA1-0000-1000-8000-00805F9B34FB")
         private val INTRO_CHAR_UUID = UUID.fromString("0000FFA2-0000-1000-8000-00805F9B34FB")
         private const val AWARE_SERVICE = "omniverse"
@@ -147,6 +158,15 @@ class NodeRadio(private val context: Context) {
         introNote(stage, detail)
     }
 
+    // BLE encounters (0xFFA3): what we advertise comes from the daemon via omni_node_entry; what we
+    // heard is the raw service-data hex (a random rotating id), never the sender's address.
+    @Volatile private var encData = ""                            // service-data hex being advertised ("" = none)
+    @Volatile private var encAdvertising = false
+    @Volatile private var encOn = false                            // the daemon says encounters are on
+    @Volatile private var encState = "off"                         // off / on / why not (status file only)
+    @Volatile private var encReported = 0                          // ids the daemon accepted
+    private val encSeen = ConcurrentHashMap<String, Long>()       // frame hex -> last heard ms
+
     private var awareSession: WifiAwareSession? = null
     private var publishSession: PublishDiscoverySession? = null
     private var subscribeSession: SubscribeDiscoverySession? = null
@@ -186,6 +206,8 @@ class NodeRadio(private val context: Context) {
                 for ((host, v) in addressed) post(host, v.first, v.second, v.third)
                 postBleNearby()
                 refreshIntroBlob()
+                refreshEncounterAdvert()
+                reportEncounters()
                 writeStatus()
             }
             main.postDelayed(this, REFRESH_MS)
@@ -258,6 +280,11 @@ class NodeRadio(private val context: Context) {
                 })
                 .put("ble_nearby", nearby)
                 .put("ble_met", metPosted)
+                .put("ble_enc", JSONObject()
+                    .put("state", encState)
+                    .put("advertising", encAdvertising)
+                    .put("heard", encSeen.filterValues { now - it < ENC_FRESH_MS }.size)
+                    .put("reported", encReported))
                 .put("ble_intro", JSONObject()
                     .put("attempts", introAttempts)
                     .put("connected", introConnected)
@@ -319,6 +346,8 @@ class NodeRadio(private val context: Context) {
     }
 
     private fun seen(r: ScanResult?) {
+        val enc = r?.scanRecord?.getServiceData(ENC_SERVICE_UUID)
+        if (enc != null) { heardEncounter(enc); return }
         val data = r?.scanRecord?.getServiceData(SERVICE_UUID) ?: return
         val hex = data.joinToString("") { "%02x".format(it.toInt() and 0xff) }
         if (nodeKey.startsWith(hex)) return
@@ -347,7 +376,8 @@ class NodeRadio(private val context: Context) {
         ) ?: err("ble: advertising not supported on this phone")
         scanner = adapter.bluetoothLeScanner
         scanner?.let {
-            it.startScan(listOf(ScanFilter.Builder().setServiceUuid(SERVICE_UUID).build()),
+            it.startScan(listOf(ScanFilter.Builder().setServiceUuid(SERVICE_UUID).build(),
+                ScanFilter.Builder().setServiceUuid(ENC_SERVICE_UUID).build()),
                 ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_POWER).build(), scanCallback)
             bleScanning = true
         }
@@ -356,6 +386,8 @@ class NodeRadio(private val context: Context) {
 
     private fun stopBle() {
         try { advertiser?.stopAdvertising(advertiseCallback) } catch (_: Throwable) {}
+        try { advertiser?.stopAdvertising(encAdvertiseCallback) } catch (_: Throwable) {}
+        encAdvertising = false; encData = ""; encOn = false; encSeen.clear()
         try { scanner?.stopScan(scanCallback) } catch (_: Throwable) {}
         closeActiveGatt()
         try { gattServer?.close() } catch (_: Throwable) {}
@@ -572,6 +604,82 @@ class NodeRadio(private val context: Context) {
         } catch (e: Exception) {
             introNote("met_exception", e.javaClass.simpleName)
             err("ble intro: hand-in failed (${e.javaClass.simpleName})")
+        }
+    }
+
+    // ---- BLE encounters (0xFFA3): advertise the rotating id while encounters are on, report what we hear ----
+
+    private fun entry() = Python.getInstance().getModule("omni_node_entry")
+
+    private val encAdvertiseCallback = object : AdvertiseCallback() {
+        override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) { encAdvertising = true; encState = "on"; writeStatus() }
+        override fun onStartFailure(errorCode: Int) {
+            encAdvertising = false; encData = ""
+            encState = "advertise failed ($errorCode)"     // e.g. 2 = this phone can't run a second advertisement
+        }
+    }
+
+    private fun heardEncounter(raw: ByteArray) {
+        if (!encOn) return                                      // encounters off here: don't collect ids
+        val hex = raw.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+        if (hex == encData) return
+        val isNew = encSeen.put(hex, System.currentTimeMillis()) == null
+        if (isNew) io.execute { reportEncounters() }
+    }
+
+    /** Asks omni_node_entry what to advertise (the daemon's id, or nothing while encounters are off) and
+     *  restarts the 0xFFA3 advertisement whenever it changes, so the Bluetooth random address rotates
+     *  with the id. Runs on the io thread; the radio calls go to the main thread. */
+    private fun refreshEncounterAdvert() {
+        if (!running) return
+        val a = try { JSONObject(entry().callAttr("ble_enc_advert_json", context.filesDir.absolutePath).toString()) }
+            catch (t: Throwable) { encState = "check failed (${t.javaClass.simpleName})"; return }
+        val want = if (a.optBoolean("on")) a.optString("data_hex") else ""
+        encOn = want.isNotEmpty()
+        if (!encOn) { encState = a.optString("reason").ifEmpty { "off" }; encSeen.clear() }
+        if (want != encData) main.post { applyEncounterAdvert(want) }
+        val next = a.optLong("check_in_ms", REFRESH_MS)
+        if (want.isNotEmpty() && next < REFRESH_MS) main.postDelayed({ if (running) io.execute { refreshEncounterAdvert() } }, next)
+    }
+
+    private fun applyEncounterAdvert(hex: String) {
+        val adv = advertiser
+        try { adv?.stopAdvertising(encAdvertiseCallback) } catch (_: Throwable) {}
+        encAdvertising = false
+        encData = hex
+        if (hex.isEmpty()) { encSeen.clear(); writeStatus(); return }
+        if (adv == null) { encState = "no advertiser"; encData = ""; return }
+        if (Build.VERSION.SDK_INT >= 31 &&
+            context.checkSelfPermission("android.permission.BLUETOOTH_ADVERTISE") != PackageManager.PERMISSION_GRANTED) {
+            encState = "needs Nearby devices permission"; encData = ""; return
+        }
+        val bytes = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        safe("ble enc") {
+            adv.startAdvertising(
+                AdvertiseSettings.Builder()
+                    .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+                    .setConnectable(false).build(),
+                AdvertiseData.Builder().setIncludeDeviceName(false).setIncludeTxPowerLevel(false)
+                    .addServiceUuid(ENC_SERVICE_UUID).addServiceData(ENC_SERVICE_UUID, bytes).build(),
+                encAdvertiseCallback
+            )
+        }
+    }
+
+    /** Hands the fresh 0xFFA3 values to the daemon through omni_node_entry (it parses, de-duplicates and
+     *  posts them; the daemon refuses them while encounters are off). */
+    private fun reportEncounters() {
+        val now = System.currentTimeMillis()
+        encSeen.entries.removeIf { now - it.value >= ENC_FRESH_MS }
+        val fresh = encSeen.keys.toList()
+        if (fresh.isEmpty()) return
+        try {
+            val r = JSONObject(entry().callAttr("ble_enc_report_json", context.filesDir.absolutePath,
+                JSONArray(fresh).toString()).toString())
+            encReported += r.optInt("sent")
+            if (r.optBoolean("off")) encSeen.clear()
+        } catch (_: Throwable) {
         }
     }
 

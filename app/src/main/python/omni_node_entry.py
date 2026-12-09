@@ -217,3 +217,113 @@ def apk_update_json(files_dir: str, current: str = "", env_json: str = "{}") -> 
     except Exception:  # noqa: BLE001 - only the shared banner; the answer above still stands
         pass
     return json.dumps(info)
+
+
+# ---- Bluetooth encounters (daemon v8.35.0+, Omni Node 0.6.6) -------------------------------------
+# NodeRadio (Kotlin) owns the radio and stays dumb: it advertises whatever ble_enc_advert_json() says and
+# hands every raw 0xFFA3 service-data value it heard to ble_enc_report_json(). The frame logic, the
+# opt-in check and the daemon calls live here, so CI can test them without a phone.
+#   Frame (Omni-Daemon omni_ble_discovery_engine.encode_enc_service_data): 0x01 + 16-byte rotating enc id.
+#   Nothing in it is stable: no node key, node id, name, or device address.
+ENC_SERVICE_UUID = "0000FFA3-0000-1000-8000-00805F9B34FB"
+ENC_FRAME_VERSION = 0x01
+ENC_REPORT_MAX = 32                    # daemon BLE_ENC_REPORT_MAX
+ENC_CHECK_MIN_MS = 5_000
+ENC_CHECK_MAX_MS = 60_000              # NodeRadio's normal refresh tick
+_HEX = set("0123456789abcdef")
+
+
+def parse_enc_frame(data_hex) -> str:
+    """The 32-hex encounter id in a 0xFFA3 service-data value (hex string), or "" when it isn't a
+    version-1 frame. Same rule as the daemon's decode_enc_service_data."""
+    h = str(data_hex or "").strip().lower()
+    if len(h) != 34 or any(c not in _HEX for c in h) or int(h[:2], 16) != ENC_FRAME_VERSION:
+        return ""
+    return h[2:]
+
+
+def enc_report_body(raw_values) -> dict:
+    """{"seen": [...]} for POST /api/encounters/ble/sightings: valid frames only, de-duplicated, at most
+    ENC_REPORT_MAX, in the order heard. Raw values are hex strings straight from the scanner."""
+    out = []
+    for v in raw_values if isinstance(raw_values, list) else []:
+        enc = parse_enc_frame(v)
+        if enc and enc not in out:
+            out.append(enc)
+        if len(out) >= ENC_REPORT_MAX:
+            break
+    return {"seen": out}
+
+
+def advert_from_daemon(code: int, body) -> dict:
+    """What NodeRadio should advertise, from GET /api/encounters/ble. {on, uuid, data_hex, check_in_ms,
+    reason}. Off (and nothing advertised) unless the daemon says encounters are on AND its frame is valid."""
+    off = {"on": False, "uuid": ENC_SERVICE_UUID, "data_hex": "", "check_in_ms": ENC_CHECK_MAX_MS}
+    if code == 404:
+        return dict(off, reason="daemon_too_old")
+    if code != 200 or not isinstance(body, dict):
+        return dict(off, reason=f"daemon_http_{code}")
+    if body.get("enabled") is not True:
+        return dict(off, reason="encounters_off")
+    data = str(body.get("service_data_hex") or "").lower()
+    enc = parse_enc_frame(data)
+    if not enc or enc != str(body.get("enc") or "").lower():
+        return dict(off, reason="bad_frame")
+    try:
+        left_ms = int(float(body.get("expires_in_s") or 0) * 1000) + 1000
+    except (TypeError, ValueError):
+        left_ms = ENC_CHECK_MAX_MS
+    return {"on": True, "uuid": ENC_SERVICE_UUID, "data_hex": data, "reason": "",
+            "check_in_ms": max(ENC_CHECK_MIN_MS, min(ENC_CHECK_MAX_MS, left_ms))}
+
+
+def _local_call(path: str, body: dict = None, timeout: float = 4.0) -> tuple:
+    """(status, json) from this phone's daemon on loopback :5000, with the local token. Never raises."""
+    import urllib.error
+    import urllib.request
+    port = os.environ.get("OMNI_IPC_PORT", "").strip() or "5000"
+    tok_file = os.environ.get("OMNI_LOCAL_TOKEN_FILE", "").strip() or os.path.join(
+        os.environ.get("HOME", ""), ".omni", "local_token")
+    try:
+        with open(tok_file, encoding="utf-8") as f:
+            token = f.read().strip()
+    except OSError:
+        token = ""
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data,
+                                 method="GET" if body is None else "POST",
+                                 headers={"Content-Type": "application/json", "X-Omni-Local-Token": token})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            return r.status, json.loads(r.read() or b"{}")
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read() or b"{}")
+        except ValueError:
+            return e.code, {}
+    except (OSError, ValueError) as e:
+        return 0, {"error": type(e).__name__}
+
+
+def ble_enc_advert_json(files_dir: str) -> str:
+    """NodeRadio's tick: should this phone advertise its rotating encounter id over Bluetooth, and what."""
+    _home(files_dir)
+    code, body = _local_call("/api/encounters/ble")
+    return json.dumps(advert_from_daemon(code, body))
+
+
+def ble_enc_report_json(files_dir: str, raw_json: str = "[]") -> str:
+    """Hands the 0xFFA3 values NodeRadio heard to the daemon. {ok, sent, off?, status}. The daemon keeps
+    them in memory only and refuses them (409) while encounters are off."""
+    _home(files_dir)
+    try:
+        raw = json.loads(raw_json or "[]")
+    except ValueError:
+        raw = []
+    body = enc_report_body(raw)
+    if not body["seen"]:
+        return json.dumps({"ok": True, "sent": 0, "status": 0})
+    code, out = _local_call("/api/encounters/ble/sightings", body)
+    return json.dumps({"ok": code == 200, "sent": len(body["seen"]) if code == 200 else 0, "status": code,
+                       "off": code == 409, "pending": (out or {}).get("pending", 0) if code == 200 else 0})

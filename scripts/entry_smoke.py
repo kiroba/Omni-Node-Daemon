@@ -84,6 +84,45 @@ u = json.loads(e.apk_update_json(files, version, env))
 assert not u["ok"] and not u["newer"] and u["line"], u                  # plain message, no exception
 del os.environ["OMNI_NODE_APK_UPDATE_URL"]
 print("OK: in-app update picks the newest APK release;", u["line"])
+# Bluetooth encounters (Node 0.6.6, daemon 8.35.0+): frame parsing always; the live round trip when the
+# packaged daemon has the "ble_encounters" feature (a PR build packages Omni-Daemon main, which may be older).
+enc = "0123456789abcdef" * 2
+assert e.parse_enc_frame("01" + enc) == enc and e.parse_enc_frame("01" + enc.upper()) == enc
+for bad in ("", "02" + enc, enc, "01" + enc[:-2], "01" + enc + "00", "01" + "zz" * 16, None, 5):
+    assert e.parse_enc_frame(bad) == "", bad
+body = e.enc_report_body(["01" + enc, "01" + enc, "junk", "02" + enc] + ["01%032x" % i for i in range(40)])
+assert body["seen"][0] == enc and len(body["seen"]) == 32 and len(set(body["seen"])) == 32, body
+assert e.advert_from_daemon(404, {})["reason"] == "daemon_too_old"
+assert not e.advert_from_daemon(200, {"enabled": False})["on"]
+assert not e.advert_from_daemon(200, {"enabled": True, "enc": enc, "service_data_hex": "02" + enc})["on"]
+assert not e.advert_from_daemon(200, {"enabled": True, "enc": "f" * 32, "service_data_hex": "01" + enc})["on"]
+a = e.advert_from_daemon(200, {"enabled": True, "enc": enc, "service_data_hex": "01" + enc, "expires_in_s": 900})
+assert a["on"] and a["data_hex"] == "01" + enc and a["check_in_ms"] == 60_000 and a["uuid"][4:8] == "FFA3", a
+assert e.advert_from_daemon(200, {"enabled": True, "enc": enc, "service_data_hex": "01" + enc,
+                                  "expires_in_s": 0.5})["check_in_ms"] == 5_000
+assert json.loads(e.ble_enc_report_json(files, "[]")) == {"ok": True, "sent": 0, "status": 0}
+adv = json.loads(e.ble_enc_advert_json(files))
+if adv["reason"] == "daemon_too_old":
+    print("SKIP: packaged daemon has no Bluetooth encounters (needs 8.35.0+); frame logic checked")
+else:
+    assert adv == dict(adv, on=False, reason="encounters_off"), adv          # off by default: no advert
+    r = json.loads(e.ble_enc_report_json(files, json.dumps(["01" + enc])))
+    assert r["off"] and not r["ok"], r
+    r = json.loads(e.do_json(files, "encounters", json.dumps({"on": True, "name": "CI phone"}), env))
+    assert r["ok"], r
+    adv = json.loads(e.ble_enc_advert_json(files))
+    assert adv["on"] and len(adv["data_hex"]) == 34 and adv["data_hex"].startswith("01"), adv
+    st = json.loads(e.ui_state_json(files, env, True))
+    assert st["encounters"]["ble"] and st["encounters"]["hint"] == st["words"]["ENC_HINT_BLE"], st["encounters"]
+    node_id = json.loads(e.duties_json(files, env, False))["node_id"]
+    assert node_id[:32] not in adv["data_hex"], "the advert must never carry the node key"
+    r = json.loads(e.ble_enc_report_json(files, json.dumps(["01" + "ab" * 16, adv["data_hex"], "junk"])))
+    assert r["ok"] and r["sent"] == 2, r                                     # own id: the daemon ignores it
+    r = json.loads(e.do_json(files, "encounters", json.dumps({"on": False}), env))
+    assert r["ok"], r
+    adv = json.loads(e.ble_enc_advert_json(files))
+    assert not adv["on"] and adv["reason"] == "encounters_off", adv          # off again: radio stops
+    print("OK: Bluetooth encounters advert follows the opt-in; sightings reach the daemon")
 words = json.loads(e.words_json(files))
 assert words["NOTIF_TURN_OFF"] and os.path.exists(os.path.join(files, ".omni", "node_words.json"))
 print(f"OK: shared core through omni_node_entry on Python {sys.version.split()[0]} (Node {version})")

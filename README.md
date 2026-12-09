@@ -62,6 +62,15 @@ proven phone → desktop; phone inbound still 0 events).
   lists `encounters`). Off by default. From 0.5.4 (daemon v8.31.0) the app has a People you met section: a switch, your display
   name, the list of people you met, and Forget / Forget everyone. Daemon side: Omni-Daemon `Admin/docs/ENCOUNTERS.md`.
 
+- **Bluetooth encounters (0.6.6, needs daemon v8.35.0):** with People you met on, the phone also sends a
+  second, non-connectable BLE advertisement (UUID `0xFFA3`) holding only the daemon's rotating encounter id
+  (`0x01` + 16 random bytes, new every 15 min, restarted on each rotation), and listens for others. Heard ids
+  go to the daemon (`POST :5000/api/encounters/ble/sightings`, memory only), which finishes the meeting over
+  whatever already reaches that phone (Wi-Fi Aware, a shared network, an earlier BLE introduction). Turning
+  encounters off stops the advertisement within a minute. The Nearby devices permission is asked when you
+  turn the switch on. Logic in `omni_node_entry.py` (`ble_enc_advert_json`, `ble_enc_report_json`), covered by
+  `scripts/entry_smoke.py`. Not yet tried on two real phones.
+
 ## One app, every platform (0.5.0)
 Omni Node on Android and on the desktop (Windows, macOS, Linux) is **one app**: the screen state and
 every action come from one shared core in Omni-Daemon (`Admin/omni_node_core.py`, words in

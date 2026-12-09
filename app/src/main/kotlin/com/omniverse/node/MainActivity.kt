@@ -499,11 +499,21 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Turning on with no saved name asks for one first (the core answers ask_name). */
+    /** Turning on with no saved name asks for one first (the core answers ask_name). Once it is on, a phone
+     *  whose daemon does Bluetooth encounters asks for the Nearby devices permission now, if it's missing:
+     *  this is the moment the person chose to be found nearby, not app start. */
     private fun toggleEncounters(on: Boolean) {
         act("encounters", JSONObject().put("on", on)) { r ->
             if (on && r.optBoolean("ask_name")) encounterNameDialog(turnOn = true)
+            else if (on && r.optBoolean("ok")) askEncounterRadioPermissions()
         }
+    }
+
+    private fun askEncounterRadioPermissions() {
+        if (Build.VERSION.SDK_INT < 31) return              // older Android: BLE needs no runtime grant beyond start
+        val bt = listOf("android.permission.BLUETOOTH_SCAN", "android.permission.BLUETOOTH_ADVERTISE",
+            "android.permission.BLUETOOTH_CONNECT").filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+        if (bt.isNotEmpty()) requestPermissions(bt.toTypedArray(), REQ_ENC_RADIOS)
     }
 
     private fun encounterNameDialog(turnOn: Boolean?) {
@@ -511,7 +521,9 @@ class MainActivity : Activity() {
         inputDialog(w("ENC_NAME"), w("ENC_NAME_HOWTO"), w("ENC_NAME_EXAMPLE"), w("OK"),
             type = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PERSON_NAME, initial = cur) { name ->
             if (name.isBlank()) return@inputDialog
-            if (turnOn == true) act("encounters", JSONObject().put("on", true).put("name", name.trim()))
+            if (turnOn == true) act("encounters", JSONObject().put("on", true).put("name", name.trim())) { r ->
+                if (r.optBoolean("ok")) askEncounterRadioPermissions()
+            }
             else act("encounter_name", JSONObject().put("name", name.trim()))
         }
     }
@@ -925,6 +937,11 @@ class MainActivity : Activity() {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         // The node runs either way; without the permission the status just isn't in the shade.
         if (requestCode == REQ_RADIOS) { OmniDaemonService.radiosChanged(this); return }
+        if (requestCode == REQ_ENC_RADIOS) {
+            OmniDaemonService.radiosChanged(this)
+            if (grantResults.any { it != PackageManager.PERMISSION_GRANTED }) toast(getString(R.string.enc_ble_permission_off))
+            return
+        }
         if (requestCode == REQ_CAMERA) {
             if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) startScanner()
             else {
@@ -965,6 +982,7 @@ class MainActivity : Activity() {
         private const val REQ_ALLOW_INSTALL = 9
         private const val REQ_CAMERA = 10
         private const val REQ_SCAN = 11
+        private const val REQ_ENC_RADIOS = 12
         private const val PAIR_SCHEME = "omni://pair?"
     }
 }
