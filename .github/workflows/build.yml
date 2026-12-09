@@ -18,7 +18,7 @@ env:
   # TEMPORARY: the shared core (Omni-Daemon PR #17, daemon 8.27.0) isn't on Omni-Daemon main yet.
   # Switch this default back to 'main' once #17 merges, BEFORE tagging a release.
   DAEMON_REF: ${{ github.event.inputs.daemon_ref || 'main' }}
-  MIN_DAEMON: "8.35.0"   # oldest Omni-Daemon a tagged release may package (0.6.6: Bluetooth encounters)
+  MIN_DAEMON: "8.36.0"   # oldest Omni-Daemon a tagged release may package (0.6.7: GATT handshake + Aware token)
 
 permissions:
   contents: read

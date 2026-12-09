@@ -143,6 +143,35 @@ else:
     assert r["ok"] and r["sent"] == 1 and r["resolved"] == [], r              # a stranger never resolves
     assert node_id[:32] not in json.dumps(adv)
     print("OK: 0xFFA0 advert is off with no pairing; unknown tokens stay unresolved")
+# GATT introduction handshake + Wi-Fi Aware token (daemon 8.36.0 "ble_intro_v3" / "aware_rpa"): nothing
+# identifying before a mutual pairing proof; the Aware publish carries a resolvable token, never the key.
+assert e.intro_answer(404, {})["close"] and e.intro_answer(404, {})["reason"] == "daemon_too_old"
+assert e.intro_answer(200, {"close": True, "reason": "unpaired"})["close"]
+assert e.intro_answer(200, {"sid": "s", "msg": "zz"})["close"]                        # malformed answer
+ok = e.intro_answer(200, {"sid": "s", "msg": "ab" * 18, "done": False})
+assert ok["ok"] and not ok["close"] and ok["msg"] == "ab" * 18, ok
+assert json.loads(e.ble_intro_json(files, json.dumps({"role": "nobody"})))["close"]
+assert e.aware_info_from_daemon(404, {})["reason"] == "daemon_too_old"
+assert not e.aware_info_from_daemon(200, {"enabled": True, "token_hex": "ab" * 32})["on"]   # a key: refused
+assert e.aware_info_from_daemon(200, {"enabled": True, "token_hex": fr, "expires_in_s": 900})["token"] == fr
+aw = json.loads(e.aware_token_json(files))
+if aw["reason"] == "daemon_too_old":
+    print("SKIP: packaged daemon has no Aware token / intro handshake (needs 8.36.0+); answer logic checked")
+else:
+    node_id = json.loads(e.duties_json(files, env, False))["node_id"]
+    assert not aw["on"] and aw["reason"] == "no_paired_peers", aw                # no pairing: no publish
+    assert json.loads(e.aware_resolve_json(files, json.dumps([fr])))["resolved"] == []   # stranger
+    import omni_ble_discovery_engine as ble_engine                                # the packaged daemon's
+    V = ble_engine.INTRO_VERSION
+    hello = "%02x%02x" % (V, ble_engine.M_HELLO) + os.urandom(16).hex()                                   # a stranger's M1
+    r = json.loads(e.ble_intro_json(files, json.dumps({"role": "server", "msg": hello})))
+    assert r["ok"] and len(r["msg"]) == 2 * (2 + 16) and node_id not in json.dumps(r), r   # a nonce only
+    r2 = json.loads(e.ble_intro_json(files, json.dumps({"role": "server", "sid": r["sid"],
+                                                         "msg": "%02x%02x" % (V, ble_engine.M_PROOF) + "00" * 32})))
+    assert r2["close"] and r2["msg"] == "", r2                                    # no proof: closed, nothing
+    old = json.loads(e.ble_intro_json(files, json.dumps({"role": "server", "msg": "%02x%02x" % ((V - 1) & 0xFF, ble_engine.M_HELLO) + "11" * 16})))
+    assert old["close"], old                                                      # other version: fail closed
+    print("OK: GATT introduction gives strangers nothing; Aware publish is off with no pairing")
 words = json.loads(e.words_json(files))
 assert words["NOTIF_TURN_OFF"] and os.path.exists(os.path.join(files, ".omni", "node_words.json"))
 print(f"OK: shared core through omni_node_entry on Python {sys.version.split()[0]} (Node {version})")

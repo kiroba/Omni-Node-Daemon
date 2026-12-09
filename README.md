@@ -80,6 +80,16 @@ proven phone → desktop; phone inbound still 0 events).
   While encounters are on both adverts run; on a phone that allows only one, `0xFFA3` wins. Logic in
   `omni_node_entry.py` (`ble_advert_json`, `ble_nearby_json`). Daemon docs: `Admin/docs/BLE_DISCOVERY.md`.
 
+- **No key before proof (0.6.7, needs daemon v8.36.0 `ble_intro_v3` + `aware_rpa`):** the GATT introduction
+  no longer hands the node key to whoever connects. The phone relays bytes to the daemon's
+  `POST /api/ble/intro`: nonces both ways, the connecting side proves the pairing (HMAC keyed from the pairing),
+  then the serving side, and only then do the introductions move, encrypted (AES-GCM, session key from both
+  nonces). Strangers get a random nonce and are disconnected; attempts per device are limited (memory only).
+  Old-version peers fail closed. The Wi-Fi Aware publish carries `{"r": rotating token, "p": port}` instead of
+  the key (separate HKDF label, unlinkable to the BLE token); peers' tokens are resolved by the daemon before
+  any data path, and there is no publish with no pairing. Logic in `omni_node_entry.py` (`ble_intro_json`,
+  `aware_token_json`, `aware_resolve_json`). Daemon docs: `Admin/docs/BLE_DISCOVERY.md`.
+
 ## One app, every platform (0.5.0)
 Omni Node on Android and on the desktop (Windows, macOS, Linux) is **one app**: the screen state and
 every action come from one shared core in Omni-Daemon (`Admin/omni_node_core.py`, words in

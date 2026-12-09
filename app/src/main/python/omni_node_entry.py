@@ -396,3 +396,92 @@ def ble_nearby_json(files_dir: str, raw_json: str = "[]") -> str:
     res = [f for f in ((out or {}).get("resolved") or []) if f in seen] if code == 200 else []
     return json.dumps({"ok": code == 200, "sent": len(seen) if code == 200 else 0, "resolved": res,
                        "status": code})
+
+
+# ---- GATT introduction handshake (daemon 8.36.0+ "ble_intro_v3") ----
+# NodeRadio only carries bytes between the Bluetooth link and the daemon's POST /api/ble/intro, which runs
+# the handshake (nonces both ways, mutual pairing proof, then sealed introductions). Nothing identifying is
+# served before both proofs verify; close=true means drop the link and send nothing. Never logged.
+INTRO_MSG_MAX_HEX = 4096
+
+
+def intro_answer(code: int, body) -> dict:
+    """Normalises the daemon's answer for NodeRadio: {ok, sid, msg (hex), done, close, met, status}.
+    Anything but a well-formed 200 closes the link (an older daemon answers 404: no introductions)."""
+    if code != 200 or not isinstance(body, dict) or body.get("close"):
+        return {"ok": False, "sid": "", "msg": "", "done": False, "close": True, "met": False, "status": code,
+                "reason": str((body if isinstance(body, dict) else {}).get("reason") or
+                              ("daemon_too_old" if code == 404 else f"http_{code}"))[:40]}
+    msg = str(body.get("msg") or "").lower()
+    if len(msg) > INTRO_MSG_MAX_HEX or len(msg) % 2 or any(c not in _HEX for c in msg):
+        return {"ok": False, "sid": "", "msg": "", "done": False, "close": True, "met": False, "status": code,
+                "reason": "bad_answer"}
+    return {"ok": True, "sid": str(body.get("sid") or "")[:64], "msg": msg, "done": bool(body.get("done")),
+            "close": False, "met": bool(body.get("met")), "status": code, "reason": ""}
+
+
+def ble_intro_json(files_dir: str, step_json: str = "{}") -> str:
+    """One handshake step for NodeRadio. step_json: {"role", "sid"?, "msg"? (hex), "token"? (resolved
+    0xFFA0 frame, client start), "endpoints"? [{"host","port"}]}."""
+    _home(files_dir)
+    try:
+        step = json.loads(step_json or "{}")
+    except ValueError:
+        step = {}
+    if not isinstance(step, dict) or step.get("role") not in ("client", "server"):
+        return json.dumps(intro_answer(400, {"close": True, "reason": "bad_step"}))
+    body = {k: step[k] for k in ("role", "sid", "msg", "token", "endpoints") if k in step}
+    if len(str(body.get("msg") or "")) > INTRO_MSG_MAX_HEX:
+        return json.dumps(intro_answer(400, {"close": True, "reason": "too_long"}))
+    code, out = _local_call("/api/ble/intro", body)
+    return json.dumps(intro_answer(code, out))
+
+
+# ---- Wi-Fi Aware publish token (daemon 8.36.0+ "aware_rpa") ----
+# The publish's service-specific info is {"r": <rotating resolvable token>, "p": port}, never the node key.
+AWARE_TOKEN_MAX = 16
+
+
+def aware_info_from_daemon(code: int, body) -> dict:
+    """{on, token, check_in_ms, reason}: publish only with a valid token (off with no pairing / old daemon)."""
+    off = {"on": False, "token": "", "check_in_ms": ENC_CHECK_MAX_MS}
+    if code == 404:
+        return dict(off, reason="daemon_too_old")
+    if code != 200 or not isinstance(body, dict):
+        return dict(off, reason=f"daemon_http_{code}")
+    if body.get("enabled") is not True:
+        return dict(off, reason=str(body.get("reason") or "off"))
+    tok = parse_rpa_frame(body.get("token_hex"))
+    if not tok:
+        return dict(off, reason="bad_frame")
+    try:
+        left_ms = int(float(body.get("expires_in_s") or 0) * 1000) + 1000
+    except (TypeError, ValueError):
+        left_ms = ENC_CHECK_MAX_MS
+    return {"on": True, "token": tok, "reason": "", "check_in_ms": max(ENC_CHECK_MIN_MS, min(ENC_CHECK_MAX_MS, left_ms))}
+
+
+def aware_token_json(files_dir: str) -> str:
+    _home(files_dir)
+    code, body = _local_call("/api/radio/aware-token")
+    return json.dumps(aware_info_from_daemon(code, body))
+
+
+def aware_resolve_json(files_dir: str, raw_json: str = "[]") -> str:
+    """{ok, resolved: [tokens that are paired peers]}. Who they are stays in the daemon."""
+    _home(files_dir)
+    try:
+        raw = json.loads(raw_json or "[]")
+    except ValueError:
+        raw = []
+    seen = []
+    for v in raw if isinstance(raw, list) else []:
+        f = parse_rpa_frame(v)
+        if f and f not in seen:
+            seen.append(f)
+    seen = seen[:AWARE_TOKEN_MAX]
+    if not seen:
+        return json.dumps({"ok": True, "resolved": [], "status": 0})
+    code, out = _local_call("/api/radio/aware-resolve", {"seen": seen})
+    res = [f for f in ((out or {}).get("resolved") or []) if f in seen] if code == 200 else []
+    return json.dumps({"ok": code == 200, "resolved": res, "status": code})

@@ -62,15 +62,19 @@ import java.util.concurrent.Executors
  *   random address rotates with it, and it is off when the daemon has no pairing (or is too old). Heard
  *   0xFFA0 values go to the daemon (omni_node_entry.ble_nearby_json -> POST /api/ble/nearby), which
  *   resolves them against paired keys and answers which ones are paired peers.
- *   The advertisement is connectable (daemon 8.33+): a GATT service (0xFFA1 / 0xFFA2) serves this
- *   node's signed introduction - minted by the daemon (GET /api/ble/introduction), because the
- *   node key never leaves it - and a peer whose token resolved is connected to once to read its blob,
- *   which is handed to the daemon (POST /api/ble/met) for verification. BLE still gives no IP;
- *   the blob's endpoints are where to dial when an IP path exists. Every stage of that exchange
- *   counts its outcome into the status file (ble_intro), so a failed introduction shows where
- *   it stopped instead of vanishing.
- * - Wi-Fi Aware: publish + subscribe "omniverse", info {"h": key, "p": port}; on Android 10+ a
- *   PSK data path gives the peer's IPv6 address, which is handed to the daemon.
+ *   The advertisement is connectable: a GATT service (0xFFA1 / 0xFFA2) runs the introduction
+ *   handshake (Node 0.6.7, daemon 8.36+ "ble_intro_v3"). This side only carries bytes: every write a
+ *   peer makes goes to the daemon (omni_node_entry.ble_intro_json -> POST /api/ble/intro) and the
+ *   answer is what the peer reads next. Nonces go both ways, the connecting side proves the pairing,
+ *   then the serving side, and only then do the (encrypted) introductions move - nothing identifying
+ *   before that. A failed or unpaired peer is disconnected; attempts per device are limited (memory
+ *   only, never logged). A peer whose 0xFFA0 token resolved is connected to once to run the same
+ *   handshake as the client. BLE still gives no IP; the introduction's endpoints are where to dial
+ *   when an IP path exists. Every stage counts its outcome into the status file (ble_intro).
+ * - Wi-Fi Aware: publish + subscribe "omniverse", info {"r": rotating token, "p": port} (daemon 8.36+
+ *   "aware_rpa", never the node key; no publish with no pairing). A peer's token is resolved by the
+ *   daemon before any data path; on Android 10+ a PSK data path gives the peer's IPv6 address, which is
+ *   handed to the daemon with the token (it resolves it to the pairing itself).
  * - BLE encounters (Node 0.6.6, daemon 8.35+): while the person has "Meet people nearby" on, a SECOND,
  *   non-connectable advertisement on UUID 0xFFA3 carries only the daemon's rotating encounter id
  *   (0x01 + 16 random bytes, rotating every 15 min; no key bytes, node id or name). The scanner also
@@ -104,6 +108,9 @@ class NodeRadio(private val context: Context) {
         private const val BLE_FRESH_MS = 90_000L
         private const val INTRO_RETRY_MS = 300_000L
         private const val GATT_TIMEOUT_MS = 12_000L
+        private const val SERVE_MAX_PER_DEVICE = 3                // handshakes a device may start per window
+        private const val SERVE_WINDOW_MS = 300_000L
+        private const val SERVE_MAX_BYTES = 2048
 
         fun statusFile(c: Context) = File(c.filesDir, "radio_status.json")
 
@@ -124,7 +131,7 @@ class NodeRadio(private val context: Context) {
     private val main = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
     private var running = false
-    private var nodeKey = ""
+    private var nodeKey = ""                                      // never put on air (BLE or Wi-Fi Aware)
     private var port = 5005
     private val errors = ArrayList<String>()
 
@@ -138,7 +145,14 @@ class NodeRadio(private val context: Context) {
     @Volatile private var rpaYield = false                        // stopped so 0xFFA3 fits on a one-advert phone
 
     private var gattServer: BluetoothGattServer? = null
-    @Volatile private var introBlob: ByteArray? = null            // our signed introduction, served over GATT
+    // Server side of the handshake, per connected device (memory only, never logged or handed on):
+    // the daemon's session id, the reply the device may read next, and a prepared-write buffer.
+    private class Serving(var sid: String = "", var reply: ByteArray = ByteArray(0),
+                          val buf: java.io.ByteArrayOutputStream = java.io.ByteArrayOutputStream())
+    private val serving = ConcurrentHashMap<BluetoothDevice, Serving>()
+    private val serveTries = ConcurrentHashMap<BluetoothDevice, MutableList<Long>>()
+    @Volatile private var clientSid = ""                          // our handshake as the connecting side
+    @Volatile private var clientToken = ""
     private val introTried = ConcurrentHashMap<String, Long>()    // token -> last GATT attempt ms
     @Volatile private var activeGatt: BluetoothGatt? = null       // one client exchange at a time
     @Volatile private var metPosted = 0                           // introductions the daemon accepted
@@ -152,6 +166,7 @@ class NodeRadio(private val context: Context) {
     @Volatile private var introReadOk = 0
     @Volatile private var introServed = 0
     @Volatile private var introServedEmpty = 0
+    @Volatile private var introRefused = 0
     @Volatile private var introLast: JSONObject? = null
 
     /** Stamps the most recent introduction outcome (stage + short detail) for the status file. */
@@ -216,8 +231,8 @@ class NodeRadio(private val context: Context) {
             io.execute {
                 for ((host, v) in addressed) post(host, v.first, v.second, v.third)
                 postBleNearby()
-                refreshIntroBlob()
                 refreshRpaAdvert()
+                refreshAwarePublish()
                 refreshEncounterAdvert()
                 reportEncounters()
                 writeStatus()
@@ -238,7 +253,8 @@ class NodeRadio(private val context: Context) {
             c.setRequestProperty("Content-Type", "application/json")
             c.setRequestProperty("X-Omni-Local-Token", token)
             val body = JSONObject().put("host", host).put("port", p).put("transport", transport)
-            if (key.isNotEmpty()) body.put("node_hash", key)
+            // Wi-Fi Aware peers come with their resolvable token, never a key: the daemon resolves it.
+            if (key.isNotEmpty()) body.put(if (transport == "wifi_aware") "rpa" else "node_hash", key)
             c.outputStream.use { it.write(body.toString().toByteArray()) }
             val code = c.responseCode
             if (code == 200) "ok" else "daemon answered $code: " +
@@ -303,6 +319,7 @@ class NodeRadio(private val context: Context) {
                     .put("posted", metPosted)
                     .put("served", introServed)
                     .put("served_empty", introServedEmpty)
+                    .put("refused", introRefused)
                     .put("last", introLast ?: JSONObject.NULL))
                 .put("wifi_aware", awareState)
                 .put("missing_permissions", JSONArray(missing().toList()))
@@ -398,21 +415,118 @@ class NodeRadio(private val context: Context) {
         Build.VERSION.SDK_INT < 31 ||
             context.checkSelfPermission("android.permission.BLUETOOTH_CONNECT") == PackageManager.PERMISSION_GRANTED
 
+    /** One handshake step through the daemon (omni_node_entry.ble_intro_json). Never throws. */
+    private fun introStep(step: JSONObject): JSONObject = try {
+        JSONObject(entry().callAttr("ble_intro_json", context.filesDir.absolutePath, step.toString()).toString())
+    } catch (t: Throwable) {
+        JSONObject().put("close", true).put("reason", t.javaClass.simpleName)
+    }
+
+    private fun hexOf(b: ByteArray) = b.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+    private fun bytesOf(h: String) = ByteArray(h.length / 2) { h.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+
+    private fun endpointsJson(): JSONArray {
+        val out = JSONArray()
+        val src = localEndpoints()
+        for (i in 0 until src.length()) {
+            val e = src.optJSONObject(i) ?: continue
+            out.put(JSONObject().put("host", e.optString("h")).put("port", e.optInt("p", port)))
+        }
+        return out
+    }
+
+    /** A device may start a few handshakes per window; past that it is disconnected (memory only). */
+    private fun serveAllowed(device: BluetoothDevice): Boolean {
+        val now = System.currentTimeMillis()
+        val list = serveTries.getOrPut(device) { ArrayList() }
+        synchronized(list) {
+            list.removeAll { now - it > SERVE_WINDOW_MS }
+            if (list.size >= SERVE_MAX_PER_DEVICE) return false
+            list.add(now)
+        }
+        if (serveTries.size > 256) serveTries.keys.take(serveTries.size - 256).forEach { serveTries.remove(it) }
+        return true
+    }
+
+    private fun dropServing(device: BluetoothDevice, refused: Boolean) {
+        serving.remove(device)
+        if (refused) {
+            introRefused++
+            introNote("refused", "a peer did not prove a pairing")
+            try { gattServer?.cancelConnection(device) } catch (_: Throwable) {}
+        }
+    }
+
+    /** A complete message written by a connected device: hand it to the daemon, keep its answer for
+     *  the device's next read. Returns false when the device must get nothing and be dropped. */
+    private fun serveMessage(device: BluetoothDevice, msg: ByteArray): Boolean {
+        var st = serving[device]
+        if (st == null || st.sid.isEmpty()) {
+            if (!serveAllowed(device)) return false
+            st = Serving(); serving[device] = st
+        }
+        val step = JSONObject().put("role", "server").put("msg", hexOf(msg))
+        if (st.sid.isNotEmpty()) step.put("sid", st.sid)
+        else step.put("endpoints", endpointsJson())
+        val r = introStep(step)
+        if (r.optBoolean("close")) return false
+        st.sid = r.optString("sid")
+        st.reply = bytesOf(r.optString("msg"))
+        if (r.optBoolean("done")) {
+            serving.remove(device)
+            if (r.optBoolean("met")) { metPosted++; introNote("posted", "peer introduced itself (server side)"); writeStatus() }
+        }
+        return true
+    }
+
     private val gattServerCallback = object : BluetoothGattServerCallback() {
+        override fun onCharacteristicWriteRequest(device: BluetoothDevice, requestId: Int,
+                                                  characteristic: BluetoothGattCharacteristic, preparedWrite: Boolean,
+                                                  responseNeeded: Boolean, offset: Int, value: ByteArray?) {
+            val v = value ?: ByteArray(0)
+            var ok = characteristic.uuid == INTRO_CHAR_UUID
+            if (ok && preparedWrite) {
+                val st = serving.getOrPut(device) { Serving() }
+                ok = offset == st.buf.size() && st.buf.size() + v.size <= SERVE_MAX_BYTES
+                if (ok) st.buf.write(v)
+            } else if (ok) {
+                ok = offset == 0 && v.size <= SERVE_MAX_BYTES && serveMessage(device, v)
+            }
+            if (responseNeeded) {
+                try {
+                    gattServer?.sendResponse(device, requestId,
+                        if (ok) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE, offset, if (ok) v else null)
+                } catch (_: Throwable) {}
+            }
+            if (!ok) dropServing(device, true)
+        }
+
+        override fun onExecuteWrite(device: BluetoothDevice, requestId: Int, execute: Boolean) {
+            val st = serving[device]
+            val msg = st?.buf?.toByteArray() ?: ByteArray(0)
+            st?.buf?.reset()
+            val ok = !execute || (msg.isNotEmpty() && serveMessage(device, msg))
+            try { gattServer?.sendResponse(device, requestId,
+                if (ok) BluetoothGatt.GATT_SUCCESS else BluetoothGatt.GATT_FAILURE, 0, null) } catch (_: Throwable) {}
+            if (!ok) dropServing(device, true)
+        }
+
         override fun onCharacteristicReadRequest(device: BluetoothDevice, requestId: Int, offset: Int,
                                                  characteristic: BluetoothGattCharacteristic) {
-            val blob = introBlob
-            if (blob == null || characteristic.uuid != INTRO_CHAR_UUID) {
-                if (blob == null) {
-                    introServedEmpty++
-                    introNoteOnce("served_empty", "a peer read our introduction before the first blob fetch succeeded")
-                }
+            // Only the answer to this device's own last write; nothing before it has written a hello.
+            val reply = serving[device]?.reply
+            if (reply == null || reply.isEmpty() || characteristic.uuid != INTRO_CHAR_UUID) {
+                introServedEmpty++
                 try { gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null) } catch (_: Throwable) {}
                 return
             }
             if (offset == 0) introServed++
-            val slice = if (offset >= blob.size) ByteArray(0) else blob.copyOfRange(offset, blob.size)
+            val slice = if (offset >= reply.size) ByteArray(0) else reply.copyOfRange(offset, reply.size)
             try { gattServer?.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, offset, slice) } catch (_: Throwable) {}
+        }
+
+        override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) {
+            if (newState == BluetoothProfile.STATE_DISCONNECTED) serving.remove(device)
         }
     }
 
@@ -423,38 +537,12 @@ class NodeRadio(private val context: Context) {
         val server = mgr.openGattServer(context, gattServerCallback)
         if (server == null) { introNoteOnce("gatt_server_unavailable", "openGattServer returned null"); return }
         val ch = BluetoothGattCharacteristic(INTRO_CHAR_UUID,
-            BluetoothGattCharacteristic.PROPERTY_READ, BluetoothGattCharacteristic.PERMISSION_READ)
+            BluetoothGattCharacteristic.PROPERTY_READ or BluetoothGattCharacteristic.PROPERTY_WRITE,
+            BluetoothGattCharacteristic.PERMISSION_READ or BluetoothGattCharacteristic.PERMISSION_WRITE)
         val svc = BluetoothGattService(INTRO_SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
         svc.addCharacteristic(ch)
         server.addService(svc)
         gattServer = server
-    }
-
-    /** Fetches this node's signed introduction from the daemon (GET /api/ble/introduction) and
-     *  rebuilds the blob the GATT server hands out: short keys, our current LAN endpoints merged
-     *  in (unsigned dial hints - the daemon signs the identity, not the endpoints). An older
-     *  daemon answers 404; then there is simply nothing to serve. */
-    private fun refreshIntroBlob() {
-        val token = NodePrefs.localToken(context) ?: return
-        try {
-            val c = URL("http://127.0.0.1:5000/api/ble/introduction").openConnection() as HttpURLConnection
-            c.connectTimeout = 2000
-            c.readTimeout = 4000
-            c.setRequestProperty("X-Omni-Local-Token", token)
-            val fetchCode = c.responseCode
-            if (fetchCode != 200) { introNoteOnce("blob_fetch_http_$fetchCode", "GET /api/ble/introduction"); return }
-            val o = JSONObject(c.inputStream.bufferedReader().readText())
-            introBlob = JSONObject()
-                .put("h", o.getString("node_id"))
-                .put("m", o.optString("mesh_id", ""))
-                .put("n", o.optString("name", ""))
-                .put("t", o.getLong("ts"))
-                .put("s", o.getString("sig"))
-                .put("e", localEndpoints())
-                .toString().toByteArray()
-        } catch (e: Exception) {
-            introNoteOnce("blob_fetch_exception", e.javaClass.simpleName)
-        }
     }
 
     /** This phone's current private IPv4 addresses with the P2P port: where a node that just
@@ -477,20 +565,22 @@ class NodeRadio(private val context: Context) {
         return out
     }
 
-    /** One GATT exchange per newly seen peer (retried at most every INTRO_RETRY_MS): connect,
-     *  read the introduction blob, hand it to the daemon. Serialized - one exchange at a time,
-     *  with a watchdog so a stuck connection never blocks the next peer for long. */
-    private fun maybeIntro(device: BluetoothDevice?, prefix: String) {
+    /** One handshake per newly seen paired peer (retried at most every INTRO_RETRY_MS): connect, then
+     *  write/read through the daemon until both proofs and introductions are done. Serialized - one
+     *  exchange at a time, with a watchdog so a stuck connection never blocks the next peer for long. */
+    private fun maybeIntro(device: BluetoothDevice?, token: String) {
         if (device == null || !running || activeGatt != null) return
         if (!hasConnectPermission()) {
             introNoteOnce("no_connect_permission", "BLUETOOTH_CONNECT not granted; introductions cannot start")
             return
         }
         val now = System.currentTimeMillis()
-        val last = introTried[prefix]
+        val last = introTried[token]
         if (last != null && now - last < INTRO_RETRY_MS) return
-        introTried[prefix] = now
+        introTried[token] = now
         introAttempts++
+        clientSid = ""
+        clientToken = token
         try {
             val gatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
             if (gatt == null) { introNote("connect_failed", "connectGatt returned null"); return }
@@ -505,8 +595,18 @@ class NodeRadio(private val context: Context) {
     private fun closeActiveGatt() {
         val g = activeGatt ?: return
         activeGatt = null
+        clientSid = ""; clientToken = ""
         try { g.disconnect() } catch (_: Throwable) {}
         try { g.close() } catch (_: Throwable) {}
+    }
+
+    @Suppress("DEPRECATION")
+    private fun clientWrite(gatt: BluetoothGatt, msgHex: String) {
+        val ch = gatt.getService(INTRO_SERVICE_UUID)?.getCharacteristic(INTRO_CHAR_UUID)
+        if (ch == null) { gatt.disconnect(); return }
+        ch.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT     // long writes become prepared writes
+        ch.value = bytesOf(msgHex)
+        if (!gatt.writeCharacteristic(ch)) { introNote("write_failed", "write could not start"); gatt.disconnect() }
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
@@ -536,71 +636,52 @@ class NodeRadio(private val context: Context) {
                 introNote("service_missing", "discovery status $status")
                 err("ble intro: peer has no introduction service (discovery status $status)")
                 gatt.disconnect()
-            } else if (!gatt.readCharacteristic(ch)) {
-                introNote("read_failed", "read could not start")
-                gatt.disconnect()
+                return
             }
+            val tok = clientToken
+            io.execute {
+                val r = introStep(JSONObject().put("role", "client").put("token", tok).put("endpoints", endpointsJson()))
+                main.post {
+                    if (gatt !== activeGatt) return@post
+                    if (r.optBoolean("close")) { introNote("client_refused", r.optString("reason")); gatt.disconnect() }
+                    else { clientSid = r.optString("sid"); clientWrite(gatt, r.optString("msg")) }
+                }
+            }
+        }
+
+        override fun onCharacteristicWrite(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
+            if (gatt !== activeGatt) return
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                introNote("write_failed", "gatt status $status"); gatt.disconnect(); return
+            }
+            if (clientSid.isEmpty()) { gatt.disconnect(); return }        // the last message (M5) went out
+            if (!gatt.readCharacteristic(characteristic)) { introNote("read_failed", "read could not start"); gatt.disconnect() }
         }
 
         @Deprecated("Legacy callback - the value arrives via the characteristic pre-API 33")
         override fun onCharacteristicRead(gatt: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
             if (gatt !== activeGatt) return
-            if (status == BluetoothGatt.GATT_SUCCESS) {
-                val v = characteristic.value
-                if (v != null) {
-                    introReadOk++
-                    introNote("read_ok", "${v.size} bytes")
-                    io.execute { handInIntro(v) }
-                } else {
-                    introNote("blob_empty", "read succeeded but returned no value")
+            @Suppress("DEPRECATION") val v = characteristic.value
+            if (status != BluetoothGatt.GATT_SUCCESS || v == null || v.isEmpty()) {
+                introNote("read_failed", "gatt status $status"); gatt.disconnect(); return
+            }
+            introReadOk++
+            val sid = clientSid
+            io.execute {
+                val r = introStep(JSONObject().put("role", "client").put("sid", sid).put("msg", hexOf(v)))
+                main.post {
+                    if (gatt !== activeGatt) return@post
+                    if (r.optBoolean("close")) {
+                        introNote("client_refused", r.optString("reason")); gatt.disconnect(); return@post
+                    }
+                    if (r.optBoolean("done")) {
+                        clientSid = ""
+                        if (r.optBoolean("met")) { metPosted++; introNote("posted", "daemon accepted the introduction") }
+                        writeStatus()
+                    }
+                    clientWrite(gatt, r.optString("msg"))
                 }
-            } else {
-                introNote("read_failed", "gatt status $status")
             }
-            gatt.disconnect()
-        }
-    }
-
-    /** Hands a peer's introduction blob (read over GATT) to the daemon's POST /api/ble/met.
-     *  Nothing here trusts the blob - the daemon verifies the signature and keeps the meeting. */
-    private fun handInIntro(raw: ByteArray) {
-        val token = NodePrefs.localToken(context) ?: return
-        try {
-            val b = JSONObject(String(raw))
-            val eps = JSONArray()
-            val src = b.optJSONArray("e") ?: JSONArray()
-            for (i in 0 until src.length()) {
-                val e = src.optJSONObject(i) ?: continue
-                eps.put(JSONObject().put("host", e.optString("h")).put("port", e.optInt("p", port)))
-            }
-            val body = JSONObject()
-                .put("node_id", b.getString("h"))
-                .put("mesh_id", b.optString("m", ""))
-                .put("name", b.optString("n", ""))
-                .put("endpoints", eps)
-                .put("ts", b.getLong("t"))
-                .put("sig", b.getString("s"))
-            val c = URL("http://127.0.0.1:5000/api/ble/met").openConnection() as HttpURLConnection
-            c.connectTimeout = 2000
-            c.readTimeout = 4000
-            c.requestMethod = "POST"
-            c.doOutput = true
-            c.setRequestProperty("Content-Type", "application/json")
-            c.setRequestProperty("X-Omni-Local-Token", token)
-            c.outputStream.use { it.write(body.toString().toByteArray()) }
-            val code = c.responseCode
-            if (code == 200) {
-                metPosted++
-                introNote("posted", "daemon accepted the introduction")
-                writeStatus()
-            } else {
-                val why = try { c.errorStream?.bufferedReader()?.readText()?.take(120) ?: "" } catch (_: Exception) { "" }
-                introNote("met_http_$code", why)
-                err("ble intro: daemon answered $code: $why")
-            }
-        } catch (e: Exception) {
-            introNote("met_exception", e.javaClass.simpleName)
-            err("ble intro: hand-in failed (${e.javaClass.simpleName})")
         }
     }
 
@@ -729,13 +810,44 @@ class NodeRadio(private val context: Context) {
 
     // ---- Wi-Fi Aware ----
 
-    private fun localInfo() = JSONObject().put("h", nodeKey).put("p", port).toString().toByteArray()
+    @Volatile private var awareToken = ""                         // our current Aware token ("" = don't publish)
 
+    /** {"r": token, "p": port}: a rotating token only paired peers resolve, never the node key. */
+    private fun localInfo() = JSONObject().put("r", awareToken).put("p", port).toString().toByteArray()
+
+    /** (token, port) from a peer's info; anything without a well-formed token (e.g. an old {"h": key}
+     *  publish) is ignored - old peers fail closed. */
     private fun parseInfo(b: ByteArray?): Pair<String, Int?>? = try {
         val o = JSONObject(String(b ?: return null))
-        val h = o.optString("h", "")
-        if (h.isEmpty()) null else Pair(h, if (o.has("p")) o.optInt("p") else null)
+        val r = o.optString("r", "").lowercase()
+        if (r.length != RPA_FRAME_BYTES * 2 || r.any { it !in "0123456789abcdef" }) null
+        else Pair(r, if (o.has("p")) o.optInt("p") else null)
     } catch (_: Exception) { null }
+
+    /** Asks the daemon whether it is a paired peer (omni_node_entry.aware_resolve_json). */
+    private fun awarePaired(token: String): Boolean = try {
+        val r = JSONObject(entry().callAttr("aware_resolve_json", context.filesDir.absolutePath,
+            JSONArray(listOf(token)).toString()).toString())
+        r.optJSONArray("resolved")?.let { (0 until it.length()).any { i -> it.optString(i) == token } } ?: false
+    } catch (_: Throwable) { false }
+
+    /** Keeps the publish in step with the daemon's token: off with no pairing, updated on rotation. */
+    private fun refreshAwarePublish() {
+        if (!running) return
+        val a = try { JSONObject(entry().callAttr("aware_token_json", context.filesDir.absolutePath).toString()) }
+            catch (_: Throwable) { return }
+        val want = if (a.optBoolean("on")) a.optString("token") else ""
+        if (want == awareToken) return
+        main.post {
+            awareToken = want
+            val ps = publishSession
+            val session = awareSession
+            if (want.isEmpty()) { try { ps?.close() } catch (_: Throwable) {}; publishSession = null }
+            else if (ps != null) safe("wifi_aware update") {
+                ps.updatePublish(PublishConfig.Builder().setServiceName(AWARE_SERVICE).setServiceSpecificInfo(localInfo()).build())
+            } else if (session != null) safe("wifi_aware publish") { publish(session) }
+        }
+    }
 
     private fun startAware() {
         if (!context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_AWARE)) {
@@ -753,8 +865,9 @@ class NodeRadio(private val context: Context) {
             override fun onAttached(session: WifiAwareSession) {
                 if (!running) { session.close(); return }
                 awareSession = session
-                safe("wifi_aware publish") { publish(session) }
+                if (awareToken.isNotEmpty()) safe("wifi_aware publish") { publish(session) }
                 safe("wifi_aware subscribe") { subscribe(session) }
+                io.execute { refreshAwarePublish() }
             }
             override fun onAttachFailed() { awareState = "attach failed" }
         }, main)
@@ -765,8 +878,11 @@ class NodeRadio(private val context: Context) {
             object : DiscoverySessionCallback() {
                 override fun onPublishStarted(s: PublishDiscoverySession) { publishSession = s; awareState = "on" }
                 override fun onMessageReceived(peer: PeerHandle, message: ByteArray) {
-                    parseInfo(message)?.let { peerInfo[peer] = it }
-                    publishSession?.let { dataPath(it, peer) }
+                    val i = parseInfo(message) ?: return
+                    io.execute {
+                        if (!awarePaired(i.first)) return@execute         // strangers: no data path
+                        main.post { peerInfo[peer] = i; publishSession?.let { dataPath(it, peer) } }
+                    }
                 }
                 override fun onSessionTerminated() { publishSession = null }
             }, main)
@@ -778,11 +894,16 @@ class NodeRadio(private val context: Context) {
                 override fun onSubscribeStarted(s: SubscribeDiscoverySession) { subscribeSession = s; awareState = "on" }
                 override fun onServiceDiscovered(peer: PeerHandle, info: ByteArray?, mf: MutableList<ByteArray>?) {
                     val i = parseInfo(info) ?: return
-                    if (i.first == nodeKey) return
-                    peerInfo[peer] = i
-                    val s = subscribeSession ?: return
-                    safe("wifi_aware sendMessage") { s.sendMessage(peer, messageId++, localInfo()) }
-                    dataPath(s, peer)
+                    if (i.first == awareToken) return
+                    io.execute {
+                        if (!awarePaired(i.first)) return@execute         // strangers: nothing sent back
+                        main.post {
+                            peerInfo[peer] = i
+                            val s = subscribeSession ?: return@post
+                            if (awareToken.isNotEmpty()) safe("wifi_aware sendMessage") { s.sendMessage(peer, messageId++, localInfo()) }
+                            dataPath(s, peer)
+                        }
+                    }
                 }
                 override fun onSessionTerminated() { subscribeSession = null }
             }, main)
