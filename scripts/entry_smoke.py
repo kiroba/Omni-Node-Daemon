@@ -123,6 +123,26 @@ else:
     adv = json.loads(e.ble_enc_advert_json(files))
     assert not adv["on"] and adv["reason"] == "encounters_off", adv          # off again: radio stops
     print("OK: Bluetooth encounters advert follows the opt-in; sightings reach the daemon")
+# 0xFFA0 discovery advert (daemon 8.35.0 "ble_rpa"): a resolvable token, never key bytes; off with no pairing.
+fr = "02" + "ab" * 19
+assert e.parse_rpa_frame(fr) == fr and e.parse_rpa_frame(fr.upper()) == fr
+for bad in ("", "01" + "ab" * 19, "ab" * 16, fr[:-2], fr + "00", "02" + "zz" * 19, None, 7):
+    assert e.parse_rpa_frame(bad) == "", bad
+assert e.rpa_advert_from_daemon(404, {})["reason"] == "daemon_too_old"
+assert not e.rpa_advert_from_daemon(200, {"enabled": True, "service_data_hex": "ab" * 16})["on"]   # legacy prefix
+a = e.rpa_advert_from_daemon(200, {"enabled": True, "service_data_hex": fr, "expires_in_s": 900})
+assert a["on"] and a["data_hex"] == fr and a["uuid"][4:8] == "FFA0", a
+assert json.loads(e.ble_nearby_json(files, json.dumps(["ab" * 16, "junk"])))["sent"] == 0     # nothing valid sent
+adv = json.loads(e.ble_advert_json(files))
+if adv["reason"] == "daemon_too_old":
+    print("SKIP: packaged daemon has no resolvable 0xFFA0 token (needs 8.35.0+ ble_rpa); frame logic checked")
+else:
+    node_id = json.loads(e.duties_json(files, env, False))["node_id"]
+    assert not adv["on"] and adv["reason"] == "no_paired_peers", adv          # nobody could resolve it
+    r = json.loads(e.ble_nearby_json(files, json.dumps([fr])))
+    assert r["ok"] and r["sent"] == 1 and r["resolved"] == [], r              # a stranger never resolves
+    assert node_id[:32] not in json.dumps(adv)
+    print("OK: 0xFFA0 advert is off with no pairing; unknown tokens stay unresolved")
 words = json.loads(e.words_json(files))
 assert words["NOTIF_TURN_OFF"] and os.path.exists(os.path.join(files, ".omni", "node_words.json"))
 print(f"OK: shared core through omni_node_entry on Python {sys.version.split()[0]} (Node {version})")

@@ -56,10 +56,15 @@ import java.util.concurrent.Executors
  * The phone's radios, owned by Omni Node so every Omni app shares them (moved from the superapp's
  * OmniRadioDiscovery, same wire format so Node and older superapp builds still see each other).
  *
- * - BLE: advertises UUID 0xFFA0 with the first 16 bytes of the node key, scans for the same.
+ * - BLE: advertises UUID 0xFFA0 with a rotating resolvable token (Node 0.6.6, daemon 8.35+ "ble_rpa"):
+ *   0x02 + nonce + HMAC tags only paired peers can resolve, from omni_node_entry.ble_advert_json, never a
+ *   byte of the node key. It is restarted whenever the token rotates (~15 min + jitter) so the Bluetooth
+ *   random address rotates with it, and it is off when the daemon has no pairing (or is too old). Heard
+ *   0xFFA0 values go to the daemon (omni_node_entry.ble_nearby_json -> POST /api/ble/nearby), which
+ *   resolves them against paired keys and answers which ones are paired peers.
  *   The advertisement is connectable (daemon 8.33+): a GATT service (0xFFA1 / 0xFFA2) serves this
  *   node's signed introduction - minted by the daemon (GET /api/ble/introduction), because the
- *   node key never leaves it - and a newly seen peer is connected to once to read its blob,
+ *   node key never leaves it - and a peer whose token resolved is connected to once to read its blob,
  *   which is handed to the daemon (POST /api/ble/met) for verification. BLE still gives no IP;
  *   the blob's endpoints are where to dial when an IP path exists. Every stage of that exchange
  *   counts its outcome into the status file (ble_intro), so a failed introduction shows where
@@ -73,7 +78,8 @@ import java.util.concurrent.Executors
  *   POST /api/encounters/ble/sightings), which finishes the meeting over whatever transport reaches
  *   the peer. What to advertise, and whether to at all, comes from omni_node_entry.ble_enc_advert_json
  *   on every tick, so turning encounters off stops this advertisement within one tick. No Bluetooth
- *   address is ever kept, logged or handed on.
+ *   address is ever kept, logged or handed on. On a phone that can run only one advertisement, 0xFFA3
+ *   wins: "too many advertisers" stops 0xFFA0 until encounters are off again.
  * Every radio peer with an address is re-posted to loopback POST /api/sync/peers every 60 s (the daemon
  * forgets radio peers after 120 s), with the local token. The fresh BLE sightings go to the daemon too
  * (POST /api/ble/nearby, daemon 8.32+): the daemon's BLE registry is what node-health "ble" reads, and
@@ -93,6 +99,8 @@ class NodeRadio(private val context: Context) {
         private const val AWARE_SERVICE = "omniverse"
         private const val AWARE_PSK = "omniverse-mesh-dev"
         private const val REFRESH_MS = 60_000L
+        private const val RPA_FRAME_BYTES = 20                    // daemon RPA_FRAME_BYTES: 0x02 + nonce + 3 tags
+        private const val RPA_FRAME_VERSION: Byte = 0x02
         private const val BLE_FRESH_MS = 90_000L
         private const val INTRO_RETRY_MS = 300_000L
         private const val GATT_TIMEOUT_MS = 12_000L
@@ -124,11 +132,14 @@ class NodeRadio(private val context: Context) {
     private var scanner: BluetoothLeScanner? = null
     private var bleAdvertising = false
     private var bleScanning = false
-    private val bleSeen = ConcurrentHashMap<String, Long>()       // key prefix -> last seen ms
+    private val bleSeen = ConcurrentHashMap<String, Long>()       // heard 0xFFA0 token -> last seen ms
+    private val bleDevices = ConcurrentHashMap<String, BluetoothDevice>()   // token -> device (memory only)
+    @Volatile private var rpaData = ""                            // 0xFFA0 token hex being advertised ("" = none)
+    @Volatile private var rpaYield = false                        // stopped so 0xFFA3 fits on a one-advert phone
 
     private var gattServer: BluetoothGattServer? = null
     @Volatile private var introBlob: ByteArray? = null            // our signed introduction, served over GATT
-    private val introTried = ConcurrentHashMap<String, Long>()    // key prefix -> last GATT attempt ms
+    private val introTried = ConcurrentHashMap<String, Long>()    // token -> last GATT attempt ms
     @Volatile private var activeGatt: BluetoothGatt? = null       // one client exchange at a time
     @Volatile private var metPosted = 0                           // introductions the daemon accepted
 
@@ -206,6 +217,7 @@ class NodeRadio(private val context: Context) {
                 for ((host, v) in addressed) post(host, v.first, v.second, v.third)
                 postBleNearby()
                 refreshIntroBlob()
+                refreshRpaAdvert()
                 refreshEncounterAdvert()
                 reportEncounters()
                 writeStatus()
@@ -236,26 +248,25 @@ class NodeRadio(private val context: Context) {
         }
     }
 
-    /** Hands the fresh BLE sightings to the daemon (POST /api/ble/nearby, daemon 8.32+), in the
-     *  registry's wire format: the key prefixes heard on service 0xFFA0, at most 64 per report.
-     *  Fire-and-forget - an older daemon answers 404 and the node screen keeps its own count. */
+    /** Hands the fresh 0xFFA0 tokens to the daemon (omni_node_entry.ble_nearby_json -> POST /api/ble/nearby),
+     *  which resolves them against paired keys; the ones it answers as paired peers get a GATT introduction.
+     *  Strangers' tokens are never resolved, kept or handed on. */
     private fun postBleNearby() {
         val now = System.currentTimeMillis()
-        val fresh = bleSeen.filterValues { now - it < BLE_FRESH_MS }.keys.sorted()
+        bleSeen.entries.removeIf { now - it.value >= BLE_FRESH_MS }
+        bleDevices.keys.retainAll(bleSeen.keys)
+        val fresh = bleSeen.keys.sorted()
         if (fresh.isEmpty()) return
-        val token = NodePrefs.localToken(context) ?: return
         try {
-            val c = URL("http://127.0.0.1:5000/api/ble/nearby").openConnection() as HttpURLConnection
-            c.connectTimeout = 2000
-            c.readTimeout = 4000
-            c.requestMethod = "POST"
-            c.doOutput = true
-            c.setRequestProperty("Content-Type", "application/json")
-            c.setRequestProperty("X-Omni-Local-Token", token)
-            val body = JSONObject().put("seen", JSONArray(fresh.take(64)))
-            c.outputStream.use { it.write(body.toString().toByteArray()) }
-            c.responseCode
-        } catch (_: Exception) {
+            val r = JSONObject(entry().callAttr("ble_nearby_json", context.filesDir.absolutePath,
+                JSONArray(fresh.take(64)).toString()).toString())
+            val res = r.optJSONArray("resolved") ?: return
+            for (i in 0 until res.length()) {
+                val tok = res.optString(i)
+                val dev = bleDevices[tok] ?: continue
+                main.post { maybeIntro(dev, tok) }
+            }
+        } catch (_: Throwable) {
         }
     }
 
@@ -324,16 +335,6 @@ class NodeRadio(private val context: Context) {
 
     // ---- BLE ----
 
-    private fun keyPrefix(): ByteArray {
-        val clean = nodeKey.filter { it.isDigit() || it in 'a'..'f' }
-        val out = ByteArray(16)
-        var i = 0
-        while (i < 16 && i * 2 + 1 < clean.length) {
-            out[i] = clean.substring(i * 2, i * 2 + 2).toInt(16).toByte(); i++
-        }
-        return out
-    }
-
     private val advertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) { bleAdvertising = true; writeStatus() }
         override fun onStartFailure(errorCode: Int) { bleAdvertising = false; err("ble: advertise failed ($errorCode)") }
@@ -349,10 +350,12 @@ class NodeRadio(private val context: Context) {
         val enc = r?.scanRecord?.getServiceData(ENC_SERVICE_UUID)
         if (enc != null) { heardEncounter(enc); return }
         val data = r?.scanRecord?.getServiceData(SERVICE_UUID) ?: return
+        if (data.size != RPA_FRAME_BYTES || data[0] != RPA_FRAME_VERSION) return      // legacy key-prefix frames: ignored
         val hex = data.joinToString("") { "%02x".format(it.toInt() and 0xff) }
-        if (nodeKey.startsWith(hex)) return
-        bleSeen[hex] = System.currentTimeMillis()
-        maybeIntro(r.device, hex)
+        if (hex == rpaData) return
+        val isNew = bleSeen.put(hex, System.currentTimeMillis()) == null
+        r.device?.let { bleDevices[hex] = it }
+        if (isNew) io.execute { postBleNearby() }
     }
 
     private fun startBle() {
@@ -365,15 +368,8 @@ class NodeRadio(private val context: Context) {
         val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
         if (adapter == null || !adapter.isEnabled) { err("ble: Bluetooth is off"); return }
         advertiser = adapter.bluetoothLeAdvertiser
-        advertiser?.startAdvertising(
-            AdvertiseSettings.Builder()
-                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
-                .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
-                .setConnectable(true).build(),
-            AdvertiseData.Builder().setIncludeDeviceName(false).setIncludeTxPowerLevel(false)
-                .addServiceUuid(SERVICE_UUID).addServiceData(SERVICE_UUID, keyPrefix()).build(),
-            advertiseCallback
-        ) ?: err("ble: advertising not supported on this phone")
+        if (advertiser == null) err("ble: advertising not supported on this phone")
+        io.execute { refreshRpaAdvert() }       // 0xFFA0 carries only the daemon's rotating token
         scanner = adapter.bluetoothLeScanner
         scanner?.let {
             it.startScan(listOf(ScanFilter.Builder().setServiceUuid(SERVICE_UUID).build(),
@@ -387,6 +383,7 @@ class NodeRadio(private val context: Context) {
     private fun stopBle() {
         try { advertiser?.stopAdvertising(advertiseCallback) } catch (_: Throwable) {}
         try { advertiser?.stopAdvertising(encAdvertiseCallback) } catch (_: Throwable) {}
+        rpaData = ""; rpaYield = false; bleSeen.clear(); bleDevices.clear()
         encAdvertising = false; encData = ""; encOn = false; encSeen.clear()
         try { scanner?.stopScan(scanCallback) } catch (_: Throwable) {}
         closeActiveGatt()
@@ -607,6 +604,45 @@ class NodeRadio(private val context: Context) {
         }
     }
 
+    // ---- BLE discovery (0xFFA0): advertise the daemon's rotating resolvable token, never key bytes ----
+
+    /** Asks omni_node_entry for this period's 0xFFA0 token (off with no pairing, an older daemon, or while
+     *  yielding to 0xFFA3) and restarts the advertisement whenever it changes, so the Bluetooth random
+     *  address rotates in step with the token. Runs on the io thread; radio calls go to the main thread. */
+    private fun refreshRpaAdvert() {
+        if (!running || advertiser == null) return
+        val a = try { JSONObject(entry().callAttr("ble_advert_json", context.filesDir.absolutePath).toString()) }
+            catch (_: Throwable) { return }
+        val want = if (a.optBoolean("on") && !rpaYield) a.optString("data_hex") else ""
+        if (want != rpaData) main.post { applyRpaAdvert(want) }
+        val next = a.optLong("check_in_ms", REFRESH_MS)
+        if (want.isNotEmpty() && next < REFRESH_MS) main.postDelayed({ if (running) io.execute { refreshRpaAdvert() } }, next)
+    }
+
+    private fun applyRpaAdvert(hex: String) {
+        val adv = advertiser
+        try { adv?.stopAdvertising(advertiseCallback) } catch (_: Throwable) {}
+        bleAdvertising = false
+        rpaData = hex
+        if (hex.isEmpty() || adv == null) { if (adv == null) rpaData = ""; writeStatus(); return }
+        if (Build.VERSION.SDK_INT >= 31 &&
+            context.checkSelfPermission("android.permission.BLUETOOTH_ADVERTISE") != PackageManager.PERMISSION_GRANTED) {
+            rpaData = ""; return
+        }
+        val bytes = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        safe("ble adv") {
+            adv.startAdvertising(
+                AdvertiseSettings.Builder()
+                    .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_BALANCED)
+                    .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_MEDIUM)
+                    .setConnectable(true).build(),
+                AdvertiseData.Builder().setIncludeDeviceName(false).setIncludeTxPowerLevel(false)
+                    .addServiceUuid(SERVICE_UUID).addServiceData(SERVICE_UUID, bytes).build(),
+                advertiseCallback
+            )
+        }
+    }
+
     // ---- BLE encounters (0xFFA3): advertise the rotating id while encounters are on, report what we hear ----
 
     private fun entry() = Python.getInstance().getModule("omni_node_entry")
@@ -614,8 +650,13 @@ class NodeRadio(private val context: Context) {
     private val encAdvertiseCallback = object : AdvertiseCallback() {
         override fun onStartSuccess(settingsInEffect: AdvertiseSettings?) { encAdvertising = true; encState = "on"; writeStatus() }
         override fun onStartFailure(errorCode: Int) {
+            val wanted = encData
             encAdvertising = false; encData = ""
             encState = "advertise failed ($errorCode)"     // e.g. 2 = this phone can't run a second advertisement
+            if (errorCode == AdvertiseCallback.ADVERTISE_FAILED_TOO_MANY_ADVERTISERS && !rpaYield && rpaData.isNotEmpty() && wanted.isNotEmpty()) {
+                rpaYield = true                                 // one-advert phone: encounters (0xFFA3) win
+                main.post { applyRpaAdvert(""); applyEncounterAdvert(wanted) }
+            }
         }
     }
 
@@ -636,7 +677,10 @@ class NodeRadio(private val context: Context) {
             catch (t: Throwable) { encState = "check failed (${t.javaClass.simpleName})"; return }
         val want = if (a.optBoolean("on")) a.optString("data_hex") else ""
         encOn = want.isNotEmpty()
-        if (!encOn) { encState = a.optString("reason").ifEmpty { "off" }; encSeen.clear() }
+        if (!encOn) {
+            encState = a.optString("reason").ifEmpty { "off" }; encSeen.clear()
+            if (rpaYield) { rpaYield = false; refreshRpaAdvert() }  // encounters off: 0xFFA0 may come back
+        }
         if (want != encData) main.post { applyEncounterAdvert(want) }
         val next = a.optLong("check_in_ms", REFRESH_MS)
         if (want.isNotEmpty() && next < REFRESH_MS) main.postDelayed({ if (running) io.execute { refreshEncounterAdvert() } }, next)

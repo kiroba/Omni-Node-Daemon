@@ -327,3 +327,72 @@ def ble_enc_report_json(files_dir: str, raw_json: str = "[]") -> str:
     code, out = _local_call("/api/encounters/ble/sightings", body)
     return json.dumps({"ok": code == 200, "sent": len(body["seen"]) if code == 200 else 0, "status": code,
                        "off": code == 409, "pending": (out or {}).get("pending", 0) if code == 200 else 0})
+
+
+# ---- 0xFFA0 discovery advert (daemon 8.35.0+ "ble_rpa"): a rotating resolvable token, never key bytes ----
+# Frame (Omni-Daemon omni_ble_discovery_engine.build_rpa_frame): 0x02 + 4-byte nonce + 3 x 5-byte HMAC tags
+# only paired peers can resolve. The daemon builds and resolves it; this side only checks the shape, so an
+# older daemon (or any malformed answer) means: do not advertise 0xFFA0 at all.
+RPA_SERVICE_UUID = "0000FFA0-0000-1000-8000-00805F9B34FB"
+RPA_FRAME_VERSION = 0x02
+RPA_FRAME_HEX = 40
+RPA_REPORT_MAX = 64                    # daemon /api/ble/nearby limit
+
+
+def parse_rpa_frame(data_hex) -> str:
+    """The lowercase 40-hex frame when it is a version-2 0xFFA0 value, else ""."""
+    h = str(data_hex or "").strip().lower()
+    if len(h) != RPA_FRAME_HEX or any(c not in _HEX for c in h) or int(h[:2], 16) != RPA_FRAME_VERSION:
+        return ""
+    return h
+
+
+def rpa_advert_from_daemon(code: int, body) -> dict:
+    """What NodeRadio should put in the 0xFFA0 advert, from GET /api/ble/advert. {on, data_hex,
+    check_in_ms, reason}. Off unless the daemon gave a valid version-2 frame (never a key prefix)."""
+    off = {"on": False, "uuid": RPA_SERVICE_UUID, "data_hex": "", "check_in_ms": ENC_CHECK_MAX_MS}
+    if code == 404:
+        return dict(off, reason="daemon_too_old")
+    if code != 200 or not isinstance(body, dict):
+        return dict(off, reason=f"daemon_http_{code}")
+    if body.get("enabled") is not True:
+        return dict(off, reason=str(body.get("reason") or "off"))
+    data = parse_rpa_frame(body.get("service_data_hex"))
+    if not data:
+        return dict(off, reason="bad_frame")
+    try:
+        left_ms = int(float(body.get("expires_in_s") or 0) * 1000) + 1000
+    except (TypeError, ValueError):
+        left_ms = ENC_CHECK_MAX_MS
+    return {"on": True, "uuid": RPA_SERVICE_UUID, "data_hex": data, "reason": "",
+            "check_in_ms": max(ENC_CHECK_MIN_MS, min(ENC_CHECK_MAX_MS, left_ms))}
+
+
+def ble_advert_json(files_dir: str) -> str:
+    """NodeRadio's tick: the 0xFFA0 advert data (a resolvable token), or off."""
+    _home(files_dir)
+    code, body = _local_call("/api/ble/advert")
+    return json.dumps(rpa_advert_from_daemon(code, body))
+
+
+def ble_nearby_json(files_dir: str, raw_json: str = "[]") -> str:
+    """Hands the 0xFFA0 values NodeRadio heard to the daemon, which resolves them against paired keys.
+    {ok, sent, resolved: [frames that are paired peers], status}. Only valid frames are sent."""
+    _home(files_dir)
+    try:
+        raw = json.loads(raw_json or "[]")
+    except ValueError:
+        raw = []
+    seen = []
+    for v in raw if isinstance(raw, list) else []:
+        f = parse_rpa_frame(v)
+        if f and f not in seen:
+            seen.append(f)
+        if len(seen) >= RPA_REPORT_MAX:
+            break
+    if not seen:
+        return json.dumps({"ok": True, "sent": 0, "resolved": [], "status": 0})
+    code, out = _local_call("/api/ble/nearby", {"seen": seen})
+    res = [f for f in ((out or {}).get("resolved") or []) if f in seen] if code == 200 else []
+    return json.dumps({"ok": code == 200, "sent": len(seen) if code == 200 else 0, "resolved": res,
+                       "status": code})

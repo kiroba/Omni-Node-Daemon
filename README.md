@@ -71,6 +71,15 @@ proven phone → desktop; phone inbound still 0 events).
   turn the switch on. Logic in `omni_node_entry.py` (`ble_enc_advert_json`, `ble_enc_report_json`), covered by
   `scripts/entry_smoke.py`. Not yet tried on two real phones.
 
+- **Private Bluetooth discovery (0.6.6, needs daemon v8.35.0 `ble_rpa`):** the `0xFFA0` advert no longer
+  carries the first 16 bytes of the node key. It carries a rotating resolvable token (`0x02` + nonce + HMAC
+  tags keyed from each pairing's mesh key, new every ~15 min with jitter, advert restarted on each rotation):
+  only paired devices can tell it is you, strangers see random bytes. With no pairing (or an older daemon)
+  the phone does not advertise `0xFFA0` at all. Heard tokens go to the daemon (`POST /api/ble/nearby`), which
+  resolves them; GATT introductions run only with devices that resolved. Old-format adverts are ignored.
+  While encounters are on both adverts run; on a phone that allows only one, `0xFFA3` wins. Logic in
+  `omni_node_entry.py` (`ble_advert_json`, `ble_nearby_json`). Daemon docs: `Admin/docs/BLE_DISCOVERY.md`.
+
 ## One app, every platform (0.5.0)
 Omni Node on Android and on the desktop (Windows, macOS, Linux) is **one app**: the screen state and
 every action come from one shared core in Omni-Daemon (`Admin/omni_node_core.py`, words in
