@@ -84,6 +84,112 @@ u = json.loads(e.apk_update_json(files, version, env))
 assert not u["ok"] and not u["newer"] and u["line"], u                  # plain message, no exception
 del os.environ["OMNI_NODE_APK_UPDATE_URL"]
 print("OK: in-app update picks the newest APK release;", u["line"])
+# Bluetooth encounters (Node 0.6.6, daemon 8.35.0+): frame parsing always; the live round trip when the
+# packaged daemon has the "ble_encounters" feature (a PR build packages Omni-Daemon main, which may be older).
+enc = "0123456789abcdef" * 2
+assert e.parse_enc_frame("01" + enc) == enc and e.parse_enc_frame("01" + enc.upper()) == enc
+for bad in ("", "02" + enc, enc, "01" + enc[:-2], "01" + enc + "00", "01" + "zz" * 16, None, 5):
+    assert e.parse_enc_frame(bad) == "", bad
+body = e.enc_report_body(["01" + enc, "01" + enc, "junk", "02" + enc] + ["01%032x" % i for i in range(40)])
+assert body["seen"][0] == enc and len(body["seen"]) == 32 and len(set(body["seen"])) == 32, body
+assert e.advert_from_daemon(404, {})["reason"] == "daemon_too_old"
+assert not e.advert_from_daemon(200, {"enabled": False})["on"]
+assert not e.advert_from_daemon(200, {"enabled": True, "enc": enc, "service_data_hex": "02" + enc})["on"]
+assert not e.advert_from_daemon(200, {"enabled": True, "enc": "f" * 32, "service_data_hex": "01" + enc})["on"]
+a = e.advert_from_daemon(200, {"enabled": True, "enc": enc, "service_data_hex": "01" + enc, "expires_in_s": 900})
+assert a["on"] and a["data_hex"] == "01" + enc and a["check_in_ms"] == 60_000 and a["uuid"][4:8] == "FFA3", a
+assert e.advert_from_daemon(200, {"enabled": True, "enc": enc, "service_data_hex": "01" + enc,
+                                  "expires_in_s": 0.5})["check_in_ms"] == 5_000
+assert json.loads(e.ble_enc_report_json(files, "[]")) == {"ok": True, "sent": 0, "status": 0}
+adv = json.loads(e.ble_enc_advert_json(files))
+if adv["reason"] == "daemon_too_old":
+    print("SKIP: packaged daemon has no Bluetooth encounters (needs 8.35.0+); frame logic checked")
+else:
+    assert adv == dict(adv, on=False, reason="encounters_off"), adv          # off by default: no advert
+    r = json.loads(e.ble_enc_report_json(files, json.dumps(["01" + enc])))
+    assert r["off"] and not r["ok"], r
+    r = json.loads(e.do_json(files, "encounters", json.dumps({"on": True, "name": "CI phone"}), env))
+    assert r["ok"], r
+    adv = json.loads(e.ble_enc_advert_json(files))
+    assert adv["on"] and len(adv["data_hex"]) == 34 and adv["data_hex"].startswith("01"), adv
+    st = json.loads(e.ui_state_json(files, env, True))
+    assert st["encounters"]["ble"] and st["encounters"]["hint"] == st["words"]["ENC_HINT_BLE"], st["encounters"]
+    node_id = json.loads(e.duties_json(files, env, False))["node_id"]
+    assert node_id[:32] not in adv["data_hex"], "the advert must never carry the node key"
+    r = json.loads(e.ble_enc_report_json(files, json.dumps(["01" + "ab" * 16, adv["data_hex"], "junk"])))
+    assert r["ok"] and r["sent"] == 2, r                                     # own id: the daemon ignores it
+    r = json.loads(e.do_json(files, "encounters", json.dumps({"on": False}), env))
+    assert r["ok"], r
+    adv = json.loads(e.ble_enc_advert_json(files))
+    assert not adv["on"] and adv["reason"] == "encounters_off", adv          # off again: radio stops
+    print("OK: Bluetooth encounters advert follows the opt-in; sightings reach the daemon")
+# 0xFFA0 discovery advert (daemon 8.35.0 "ble_rpa"): a resolvable token, never key bytes; off with no pairing.
+fr = "02" + "ab" * 19
+assert e.parse_rpa_frame(fr) == fr and e.parse_rpa_frame(fr.upper()) == fr
+for bad in ("", "01" + "ab" * 19, "ab" * 16, fr[:-2], fr + "00", "02" + "zz" * 19, None, 7):
+    assert e.parse_rpa_frame(bad) == "", bad
+assert e.rpa_advert_from_daemon(404, {})["reason"] == "daemon_too_old"
+assert not e.rpa_advert_from_daemon(200, {"enabled": True, "service_data_hex": "ab" * 16})["on"]   # legacy prefix
+a = e.rpa_advert_from_daemon(200, {"enabled": True, "service_data_hex": fr, "expires_in_s": 900})
+assert a["on"] and a["data_hex"] == fr and a["uuid"][4:8] == "FFA0", a
+assert json.loads(e.ble_nearby_json(files, json.dumps(["ab" * 16, "junk"])))["sent"] == 0     # nothing valid sent
+adv = json.loads(e.ble_advert_json(files))
+if adv["reason"] == "daemon_too_old":
+    print("SKIP: packaged daemon has no resolvable 0xFFA0 token (needs 8.35.0+ ble_rpa); frame logic checked")
+else:
+    node_id = json.loads(e.duties_json(files, env, False))["node_id"]
+    assert not adv["on"] and adv["reason"] == "no_paired_peers", adv          # nobody could resolve it
+    r = json.loads(e.ble_nearby_json(files, json.dumps([fr])))
+    assert r["ok"] and r["sent"] == 1 and r["resolved"] == [], r              # a stranger never resolves
+    assert node_id[:32] not in json.dumps(adv)
+    print("OK: 0xFFA0 advert is off with no pairing; unknown tokens stay unresolved")
+# GATT introduction handshake + Wi-Fi Aware token (daemon 8.36.0 "ble_intro_v3" / "aware_rpa"): nothing
+# identifying before a mutual pairing proof; the Aware publish carries a resolvable token, never the key.
+assert e.intro_answer(404, {})["close"] and e.intro_answer(404, {})["reason"] == "daemon_too_old"
+assert e.intro_answer(200, {"close": True, "reason": "unpaired"})["close"]
+assert e.intro_answer(200, {"sid": "s", "msg": "zz"})["close"]                        # malformed answer
+ok = e.intro_answer(200, {"sid": "s", "msg": "ab" * 18, "done": False})
+assert ok["ok"] and not ok["close"] and ok["msg"] == "ab" * 18, ok
+assert json.loads(e.ble_intro_json(files, json.dumps({"role": "nobody"})))["close"]
+assert e.aware_info_from_daemon(404, {})["reason"] == "daemon_too_old"
+assert not e.aware_info_from_daemon(200, {"enabled": True, "token_hex": "ab" * 32})["on"]   # a key: refused
+assert e.aware_info_from_daemon(200, {"enabled": True, "token_hex": fr, "expires_in_s": 900})["token"] == fr
+aw = json.loads(e.aware_token_json(files))
+if aw["reason"] == "daemon_too_old":
+    print("SKIP: packaged daemon has no Aware token / intro handshake (needs 8.36.0+); answer logic checked")
+else:
+    node_id = json.loads(e.duties_json(files, env, False))["node_id"]
+    assert not aw["on"] and aw["reason"] == "no_paired_peers", aw                # no pairing: no publish
+    assert json.loads(e.aware_resolve_json(files, json.dumps([fr])))["resolved"] == []   # stranger
+    import omni_ble_discovery_engine as ble_engine                                # the packaged daemon's
+    V = ble_engine.INTRO_VERSION
+    hello = "%02x%02x" % (V, ble_engine.M_HELLO) + os.urandom(16).hex()                                   # a stranger's M1
+    r = json.loads(e.ble_intro_json(files, json.dumps({"role": "server", "msg": hello})))
+    assert r["ok"] and len(r["msg"]) == 2 * (2 + 16) and node_id not in json.dumps(r), r   # a nonce only
+    r2 = json.loads(e.ble_intro_json(files, json.dumps({"role": "server", "sid": r["sid"],
+                                                         "msg": "%02x%02x" % (V, ble_engine.M_PROOF) + "00" * 32})))
+    assert r2["close"] and r2["msg"] == "", r2                                    # no proof: closed, nothing
+    old = json.loads(e.ble_intro_json(files, json.dumps({"role": "server", "msg": "%02x%02x" % ((V - 1) & 0xFF, ble_engine.M_HELLO) + "11" * 16})))
+    assert old["close"], old                                                      # other version: fail closed
+    print("OK: GATT introduction gives strangers nothing; Aware publish is off with no pairing")
+# Wi-Fi Aware passphrase (daemon 8.36.1 "aware_psk"): per pairing + per session, no shared fallback.
+assert e.aware_psk_from_daemon(404, {})["reason"] == "daemon_too_old"
+assert not e.aware_psk_from_daemon(404, {"status": "ERROR"})["ok"]
+assert not e.aware_psk_from_daemon(200, {"passphrase": "short"})["ok"]
+assert not e.aware_psk_from_daemon(200, {"passphrase": "x" * 64})["ok"]
+assert e.aware_psk_from_daemon(200, {"passphrase": "A" * 43})["passphrase"] == "A" * 43
+assert json.loads(e.aware_psk_json(files, fr, fr))["reason"] == "bad_tokens"
+_kt = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app", "src", "main", "kotlin",
+                        "com", "omniverse", "node", "NodeRadio.kt"), encoding="utf-8").read()
+assert "omniverse-mesh-dev" not in _kt and "AWARE_PSK =" not in _kt, "shared Aware passphrase is back"
+fr2 = "02" + os.urandom(19).hex()
+ps = json.loads(e.aware_psk_json(files, fr, fr2))
+assert not ps["ok"] and ps["passphrase"] == "", ps                                  # stranger: nothing
+if ps["reason"] == "daemon_too_old":
+    print("SKIP: packaged daemon has no aware-psk (needs 8.36.1+); answer logic checked")
+else:
+    assert ps["reason"] == "unknown_peer", ps
+    print("OK: Wi-Fi Aware passphrase only for paired tokens; no shared passphrase")
 words = json.loads(e.words_json(files))
 assert words["NOTIF_TURN_OFF"] and os.path.exists(os.path.join(files, ".omni", "node_words.json"))
 print(f"OK: shared core through omni_node_entry on Python {sys.version.split()[0]} (Node {version})")

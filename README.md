@@ -62,6 +62,42 @@ proven phone → desktop; phone inbound still 0 events).
   lists `encounters`). Off by default. From 0.5.4 (daemon v8.31.0) the app has a People you met section: a switch, your display
   name, the list of people you met, and Forget / Forget everyone. Daemon side: Omni-Daemon `Admin/docs/ENCOUNTERS.md`.
 
+- **Bluetooth encounters (0.6.6, needs daemon v8.35.0):** with People you met on, the phone also sends a
+  second, non-connectable BLE advertisement (UUID `0xFFA3`) holding only the daemon's rotating encounter id
+  (`0x01` + 16 random bytes, new every 15 min, restarted on each rotation), and listens for others. Heard ids
+  go to the daemon (`POST :5000/api/encounters/ble/sightings`, memory only), which finishes the meeting over
+  whatever already reaches that phone (Wi-Fi Aware, a shared network, an earlier BLE introduction). Turning
+  encounters off stops the advertisement within a minute. The Nearby devices permission is asked when you
+  turn the switch on. Logic in `omni_node_entry.py` (`ble_enc_advert_json`, `ble_enc_report_json`), covered by
+  `scripts/entry_smoke.py`. Not yet tried on two real phones.
+
+- **Private Bluetooth discovery (0.6.6, needs daemon v8.35.0 `ble_rpa`):** the `0xFFA0` advert no longer
+  carries the first 16 bytes of the node key. It carries a rotating resolvable token (`0x02` + nonce + HMAC
+  tags keyed from each pairing's mesh key, new every ~15 min with jitter, advert restarted on each rotation):
+  only paired devices can tell it is you, strangers see random bytes. With no pairing (or an older daemon)
+  the phone does not advertise `0xFFA0` at all. Heard tokens go to the daemon (`POST /api/ble/nearby`), which
+  resolves them; GATT introductions run only with devices that resolved. Old-format adverts are ignored.
+  While encounters are on both adverts run; on a phone that allows only one, `0xFFA3` wins. Logic in
+  `omni_node_entry.py` (`ble_advert_json`, `ble_nearby_json`). Daemon docs: `Admin/docs/BLE_DISCOVERY.md`.
+
+- **No key before proof (0.6.7, needs daemon v8.36.0 `ble_intro_v3` + `aware_rpa`):** the GATT introduction
+  no longer hands the node key to whoever connects. The phone relays bytes to the daemon's
+  `POST /api/ble/intro`: nonces both ways, the connecting side proves the pairing (HMAC keyed from the pairing),
+  then the serving side, and only then do the introductions move, encrypted (AES-GCM, session key from both
+  nonces). Strangers get a random nonce and are disconnected; attempts per device are limited (memory only).
+  Old-version peers fail closed. The Wi-Fi Aware publish carries `{"r": rotating token, "p": port}` instead of
+  the key (separate HKDF label, unlinkable to the BLE token); peers' tokens are resolved by the daemon before
+  any data path, and there is no publish with no pairing. Logic in `omni_node_entry.py` (`ble_intro_json`,
+  `aware_token_json`, `aware_resolve_json`). Daemon docs: `Admin/docs/BLE_DISCOVERY.md`.
+
+- **Per-pairing Wi-Fi Aware passphrase (0.6.8, needs daemon v8.36.1 `aware_psk`):** the Aware data path no
+  longer uses one app-wide passphrase (anyone with the APK could join it). Each data path gets a passphrase the
+  daemon derives from that pairing's key and both peers' rotating Aware tokens (`HKDF ... "OMNI_AWARE_PSK_V1"`),
+  handed to the app over loopback with the local token (`POST /api/radio/aware-psk`) and never logged. Both
+  sides derive the same value, it changes with every token rotation, and only peers that resolved each
+  other's token get one; strangers and old daemons get no data path (no shared fallback). Peers echo the token
+  they saw (`"e"`) so both bind the same pair. Logic in `omni_node_entry.py` (`aware_psk_json`).
+
 ## One app, every platform (0.5.0)
 Omni Node on Android and on the desktop (Windows, macOS, Linux) is **one app**: the screen state and
 every action come from one shared core in Omni-Daemon (`Admin/omni_node_core.py`, words in
