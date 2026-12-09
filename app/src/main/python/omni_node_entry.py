@@ -467,6 +467,35 @@ def aware_token_json(files_dir: str) -> str:
     return json.dumps(aware_info_from_daemon(code, body))
 
 
+AWARE_PSK_MIN, AWARE_PSK_MAX = 8, 63          # Android WifiAwareNetworkSpecifier.setPskPassphrase bounds
+
+
+def aware_psk_from_daemon(code: int, body) -> dict:
+    """{ok, passphrase, reason}: a usable per-pairing Aware passphrase, or none at all (no shared fallback)."""
+    none = {"ok": False, "passphrase": ""}
+    if code == 404 and not (isinstance(body, dict) and body.get("status")):
+        return dict(none, reason="daemon_too_old")
+    if code != 200 or not isinstance(body, dict):
+        return dict(none, reason="unknown_peer" if code == 404 else f"daemon_http_{code}")
+    p = body.get("passphrase")
+    if not isinstance(p, str) or not (AWARE_PSK_MIN <= len(p) <= AWARE_PSK_MAX) \
+            or not all(33 <= ord(c) <= 126 for c in p):
+        return dict(none, reason="bad_passphrase")
+    return {"ok": True, "passphrase": p, "reason": ""}
+
+
+def aware_psk_json(files_dir: str, peer_token: str, own_token: str) -> str:
+    """The Wi-Fi Aware data-path passphrase for one resolved peer (daemon 8.36.1+ "aware_psk"), bound to both
+    tokens: `peer_token` from its publish/message, `own_token` our token as that peer saw it. Asked over
+    loopback with the local token; never logged. {ok: false} means: build no data path."""
+    _home(files_dir)
+    peer, own = parse_rpa_frame(peer_token), parse_rpa_frame(own_token)
+    if not peer or not own or peer == own:
+        return json.dumps({"ok": False, "passphrase": "", "reason": "bad_tokens"})
+    code, out = _local_call("/api/radio/aware-psk", {"peer": peer, "own": own})
+    return json.dumps(aware_psk_from_daemon(code, out))
+
+
 def aware_resolve_json(files_dir: str, raw_json: str = "[]") -> str:
     """{ok, resolved: [tokens that are paired peers]}. Who they are stays in the daemon."""
     _home(files_dir)

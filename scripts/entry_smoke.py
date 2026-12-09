@@ -172,6 +172,24 @@ else:
     old = json.loads(e.ble_intro_json(files, json.dumps({"role": "server", "msg": "%02x%02x" % ((V - 1) & 0xFF, ble_engine.M_HELLO) + "11" * 16})))
     assert old["close"], old                                                      # other version: fail closed
     print("OK: GATT introduction gives strangers nothing; Aware publish is off with no pairing")
+# Wi-Fi Aware passphrase (daemon 8.36.1 "aware_psk"): per pairing + per session, no shared fallback.
+assert e.aware_psk_from_daemon(404, {})["reason"] == "daemon_too_old"
+assert not e.aware_psk_from_daemon(404, {"status": "ERROR"})["ok"]
+assert not e.aware_psk_from_daemon(200, {"passphrase": "short"})["ok"]
+assert not e.aware_psk_from_daemon(200, {"passphrase": "x" * 64})["ok"]
+assert e.aware_psk_from_daemon(200, {"passphrase": "A" * 43})["passphrase"] == "A" * 43
+assert json.loads(e.aware_psk_json(files, fr, fr))["reason"] == "bad_tokens"
+_kt = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "app", "src", "main", "kotlin",
+                        "com", "omniverse", "node", "NodeRadio.kt"), encoding="utf-8").read()
+assert "omniverse-mesh-dev" not in _kt and "AWARE_PSK =" not in _kt, "shared Aware passphrase is back"
+fr2 = "02" + os.urandom(19).hex()
+ps = json.loads(e.aware_psk_json(files, fr, fr2))
+assert not ps["ok"] and ps["passphrase"] == "", ps                                  # stranger: nothing
+if ps["reason"] == "daemon_too_old":
+    print("SKIP: packaged daemon has no aware-psk (needs 8.36.1+); answer logic checked")
+else:
+    assert ps["reason"] == "unknown_peer", ps
+    print("OK: Wi-Fi Aware passphrase only for paired tokens; no shared passphrase")
 words = json.loads(e.words_json(files))
 assert words["NOTIF_TURN_OFF"] and os.path.exists(os.path.join(files, ".omni", "node_words.json"))
 print(f"OK: shared core through omni_node_entry on Python {sys.version.split()[0]} (Node {version})")

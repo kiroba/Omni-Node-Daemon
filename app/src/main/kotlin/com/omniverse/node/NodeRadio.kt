@@ -101,7 +101,6 @@ class NodeRadio(private val context: Context) {
         private val INTRO_SERVICE_UUID = UUID.fromString("0000FFA1-0000-1000-8000-00805F9B34FB")
         private val INTRO_CHAR_UUID = UUID.fromString("0000FFA2-0000-1000-8000-00805F9B34FB")
         private const val AWARE_SERVICE = "omniverse"
-        private const val AWARE_PSK = "omniverse-mesh-dev"
         private const val REFRESH_MS = 60_000L
         private const val RPA_FRAME_BYTES = 20                    // daemon RPA_FRAME_BYTES: 0x02 + nonce + 3 tags
         private const val RPA_FRAME_VERSION: Byte = 0x02
@@ -199,7 +198,7 @@ class NodeRadio(private val context: Context) {
     private var awareState = "idle"
     private val networkCallbacks = ArrayList<ConnectivityManager.NetworkCallback>()
     private val requestedPeers = HashSet<PeerHandle>()
-    private val peerInfo = HashMap<PeerHandle, Pair<String, Int?>>()
+    private val peerInfo = HashMap<PeerHandle, AwarePeer>()
     private var messageId = 1
 
     /** host -> (port, transport, key) of every peer with an address we keep telling the daemon about. */
@@ -812,17 +811,42 @@ class NodeRadio(private val context: Context) {
 
     @Volatile private var awareToken = ""                         // our current Aware token ("" = don't publish)
 
-    /** {"r": token, "p": port}: a rotating token only paired peers resolve, never the node key. */
-    private fun localInfo() = JSONObject().put("r", awareToken).put("p", port).toString().toByteArray()
+    /** A resolved Aware peer: its token, port, the token of ours it saw ("e"), and the per-pairing passphrase. */
+    private class AwarePeer(val token: String, val port: Int?, val echo: String, var psk: String = "")
 
-    /** (token, port) from a peer's info; anything without a well-formed token (e.g. an old {"h": key}
-     *  publish) is ignored - old peers fail closed. */
-    private fun parseInfo(b: ByteArray?): Pair<String, Int?>? = try {
+    /** {"r": token, "p": port[, "e": the peer's token we saw]}: rotating tokens only paired peers resolve,
+     *  never the node key. "e" lets both sides bind the data-path passphrase to the same two tokens. */
+    private fun localInfo(echo: String = ""): ByteArray {
+        val o = JSONObject().put("r", awareToken).put("p", port)
+        if (echo.isNotEmpty()) o.put("e", echo)
+        return o.toString().toByteArray()
+    }
+
+    /** Our info as sent to one peer: exactly the own token the passphrase was bound to, plus its token. */
+    private fun localInfoAs(own: String, echo: String): ByteArray =
+        JSONObject().put("r", own).put("p", port).put("e", echo).toString().toByteArray()
+
+    private fun isToken(t: String) = t.length == RPA_FRAME_BYTES * 2 && t.all { it in "0123456789abcdef" }
+
+    /** A peer's info; anything without a well-formed token (e.g. an old {"h": key} publish) is ignored -
+     *  old peers fail closed. */
+    private fun parseInfo(b: ByteArray?): AwarePeer? = try {
         val o = JSONObject(String(b ?: return null))
         val r = o.optString("r", "").lowercase()
-        if (r.length != RPA_FRAME_BYTES * 2 || r.any { it !in "0123456789abcdef" }) null
-        else Pair(r, if (o.has("p")) o.optInt("p") else null)
+        val e = o.optString("e", "").lowercase()
+        if (!isToken(r)) null
+        else AwarePeer(r, if (o.has("p")) o.optInt("p") else null, if (isToken(e)) e else "")
     } catch (_: Exception) { null }
+
+    /** The per-pairing, per-session data-path passphrase from the daemon (loopback + local token), bound to
+     *  both tokens; "" for a stranger or an old daemon - then no data path at all (no shared fallback).
+     *  Never logged. */
+    private fun awarePsk(peerToken: String, ownToken: String): String = try {
+        if (ownToken.isEmpty()) "" else {
+            val r = JSONObject(entry().callAttr("aware_psk_json", context.filesDir.absolutePath, peerToken, ownToken).toString())
+            if (r.optBoolean("ok")) r.optString("passphrase", "") else ""
+        }
+    } catch (_: Throwable) { "" }
 
     /** Asks the daemon whether it is a paired peer (omni_node_entry.aware_resolve_json). */
     private fun awarePaired(token: String): Boolean = try {
@@ -879,8 +903,11 @@ class NodeRadio(private val context: Context) {
                 override fun onPublishStarted(s: PublishDiscoverySession) { publishSession = s; awareState = "on" }
                 override fun onMessageReceived(peer: PeerHandle, message: ByteArray) {
                     val i = parseInfo(message) ?: return
+                    val mine = if (i.echo.isNotEmpty()) i.echo else awareToken  // our token as this peer saw it
                     io.execute {
-                        if (!awarePaired(i.first)) return@execute         // strangers: no data path
+                        if (!awarePaired(i.token)) return@execute         // strangers: no data path
+                        i.psk = awarePsk(i.token, mine)
+                        if (i.psk.isEmpty()) return@execute               // no passphrase: no data path
                         main.post { peerInfo[peer] = i; publishSession?.let { dataPath(it, peer) } }
                     }
                 }
@@ -894,13 +921,17 @@ class NodeRadio(private val context: Context) {
                 override fun onSubscribeStarted(s: SubscribeDiscoverySession) { subscribeSession = s; awareState = "on" }
                 override fun onServiceDiscovered(peer: PeerHandle, info: ByteArray?, mf: MutableList<ByteArray>?) {
                     val i = parseInfo(info) ?: return
-                    if (i.first == awareToken) return
+                    if (i.token == awareToken) return
+                    val mine = awareToken
+                    if (mine.isEmpty()) return                           // nothing to bind a passphrase to
                     io.execute {
-                        if (!awarePaired(i.first)) return@execute         // strangers: nothing sent back
+                        if (!awarePaired(i.token)) return@execute         // strangers: nothing sent back
+                        i.psk = awarePsk(i.token, mine)
+                        if (i.psk.isEmpty()) return@execute               // no passphrase: no data path
                         main.post {
                             peerInfo[peer] = i
                             val s = subscribeSession ?: return@post
-                            if (awareToken.isNotEmpty()) safe("wifi_aware sendMessage") { s.sendMessage(peer, messageId++, localInfo()) }
+                            safe("wifi_aware sendMessage") { s.sendMessage(peer, messageId++, localInfoAs(mine, i.token)) }
                             dataPath(s, peer)
                         }
                     }
@@ -911,19 +942,20 @@ class NodeRadio(private val context: Context) {
 
     @SuppressLint("NewApi")
     private fun dataPath(session: DiscoverySession, peer: PeerHandle) {
-        if (Build.VERSION.SDK_INT < 29 || !requestedPeers.add(peer)) return
+        val psk = peerInfo[peer]?.psk ?: ""
+        if (Build.VERSION.SDK_INT < 29 || psk.isEmpty() || !requestedPeers.add(peer)) return
         try {
             val req = NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI_AWARE)
-                .setNetworkSpecifier(WifiAwareNetworkSpecifier.Builder(session, peer).setPskPassphrase(AWARE_PSK).build())
+                .setNetworkSpecifier(WifiAwareNetworkSpecifier.Builder(session, peer).setPskPassphrase(psk).build())
                 .build()
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                     val info = caps.transportInfo as? WifiAwareNetworkInfo ?: return
                     val addr = info.peerIpv6Addr ?: return
                     val known = peerInfo[peer] ?: return
-                    val p = if (info.port > 0) info.port else (known.second ?: 5005)
-                    addAddressed(addr.hostAddress ?: return, p, "wifi_aware", known.first)
+                    val p = if (info.port > 0) info.port else (known.port ?: 5005)
+                    addAddressed(addr.hostAddress ?: return, p, "wifi_aware", known.token)
                 }
                 override fun onUnavailable() { requestedPeers.remove(peer); err("wifi_aware: data path unavailable") }
                 override fun onLost(network: Network) { requestedPeers.remove(peer) }

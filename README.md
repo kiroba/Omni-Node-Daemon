@@ -90,6 +90,14 @@ proven phone → desktop; phone inbound still 0 events).
   any data path, and there is no publish with no pairing. Logic in `omni_node_entry.py` (`ble_intro_json`,
   `aware_token_json`, `aware_resolve_json`). Daemon docs: `Admin/docs/BLE_DISCOVERY.md`.
 
+- **Per-pairing Wi-Fi Aware passphrase (0.6.8, needs daemon v8.36.1 `aware_psk`):** the Aware data path no
+  longer uses one app-wide passphrase (anyone with the APK could join it). Each data path gets a passphrase the
+  daemon derives from that pairing's key and both peers' rotating Aware tokens (`HKDF ... "OMNI_AWARE_PSK_V1"`),
+  handed to the app over loopback with the local token (`POST /api/radio/aware-psk`) and never logged. Both
+  sides derive the same value, it changes with every token rotation, and only peers that resolved each
+  other's token get one; strangers and old daemons get no data path (no shared fallback). Peers echo the token
+  they saw (`"e"`) so both bind the same pair. Logic in `omni_node_entry.py` (`aware_psk_json`).
+
 ## One app, every platform (0.5.0)
 Omni Node on Android and on the desktop (Windows, macOS, Linux) is **one app**: the screen state and
 every action come from one shared core in Omni-Daemon (`Admin/omni_node_core.py`, words in
