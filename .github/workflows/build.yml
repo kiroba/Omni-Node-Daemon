@@ -137,6 +137,73 @@ jobs:
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
+  apk-armeabi-v7a:
+    # The same app for 32-bit ARM phones (e.g. MediaTek MT6739 test phones that can't install the arm64 APK).
+    # Same code, same pinned daemon, same signing key and versionCode as app-debug.apk; only the ABI differs.
+    # Uploaded as its own artifact. Not attached to releases yet: the in-app updater takes the first .apk
+    # asset of a release, so a second APK there needs an ABI-aware picker first.
+    needs: [resolve, entry-smoke, parity]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: actions/setup-python@v5   # Chaquopy compiles .pyc with a matching host Python
+        with: { python-version: "3.11" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.10.2" }
+      - run: scripts/fetch_daemon.sh "${{ needs.resolve.outputs.daemon_sha }}"
+      - name: Signing key (same repo secrets as the arm64 APK)
+        env:
+          KS_B64: ${{ secrets.OMNI_SIGNING_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "${KS_B64:-}" ]; then
+            printf '%s' "$KS_B64" | base64 -d > "$RUNNER_TEMP/omni-node.jks"
+            echo "OMNI_SIGNING_KEYSTORE=$RUNNER_TEMP/omni-node.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::OMNI_SIGNING_KEYSTORE_B64 is not set: this APK gets a per-build debug key."
+          fi
+      - run: gradle :app:assembleDebug -PomniAbis=armeabi-v7a --stacktrace
+        env:
+          OMNI_SIGNING_STORE_PASSWORD: ${{ secrets.OMNI_SIGNING_STORE_PASSWORD }}
+          OMNI_SIGNING_KEY_ALIAS: ${{ secrets.OMNI_SIGNING_KEY_ALIAS }}
+          OMNI_SIGNING_KEY_PASSWORD: ${{ secrets.OMNI_SIGNING_KEY_PASSWORD }}
+      - name: Signing certificate
+        run: |
+          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n1)"
+          "$BT/apksigner" verify --print-certs app/build/outputs/apk/debug/app-debug.apk | grep -E "DN|SHA-256" || true
+          rm -f "$RUNNER_TEMP/omni-node.jks"
+      - name: APK contents (armeabi-v7a only + shared core + Node version packaged)
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/app-debug.apk dist/omni-node-android-armeabi-v7a.apk
+          ls -l dist/
+          python - <<'PY'
+          import io, zipfile
+          apk = zipfile.ZipFile("dist/omni-node-android-armeabi-v7a.apk")
+          names = apk.namelist()
+          abis = sorted({n.split("/")[1] for n in names if n.startswith("lib/") and n.count("/") >= 2})
+          assert abis == ["armeabi-v7a"], abis
+          assert any(n.startswith("lib/armeabi-v7a/") and "python" in n for n in names), "no libpython for armeabi-v7a"
+          imy = [n for n in names if n.startswith("assets/chaquopy/") and n.endswith("app.imy")]
+          assert imy, [n for n in names if n.startswith("assets/chaquopy/")][:20]
+          pkgs = zipfile.ZipFile(io.BytesIO(apk.read(imy[0]))).namelist()
+          need = ["omni_node_core", "omni_node_words", "omni_node_version", "omni_node_entry", "omni_live_daemon_server"]
+          missing = [m for m in need if not any(n.startswith(m + ".") for n in pkgs)]
+          assert not missing, (missing, pkgs)
+          req = [n for n in names if n.startswith("assets/chaquopy/requirements-") and n.endswith(".imy")]
+          print("ABIs:", abis, "| requirements:", req)
+          assert any("armeabi-v7a" in n for n in req), "cryptography not packaged for armeabi-v7a"
+          print("APK packages:", sorted(n for n in pkgs if n.startswith("omni_")))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: omni-node-android-armeabi-v7a
+          path: dist/omni-node-android-armeabi-v7a.apk
+          if-no-files-found: error
+
   desktop:
     # Same approach as The-Omniverse omni-node-windows.yml: Python sources + a launcher, smoke-tested.
     needs: resolve

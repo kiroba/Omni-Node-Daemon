@@ -12,6 +12,13 @@ val nodeVersionParts = nodeVersion.substringBefore('-').split('.').map { it.toIn
 // One stable signing key, so a new Omni Node installs over the old one (the in-app update needs that).
 // CI writes the keystore from repo secrets and sets these; without them (local builds, or before the
 // secrets exist) the APK falls back to Gradle's per-machine debug key, which Android treats as another app.
+// ABIs this APK carries. Default = the released app-debug.apk (arm64-v8a + x86_64), unchanged.
+// CI's apk-armeabi-v7a job builds a separate 32-bit APK for older phones with -PomniAbis=armeabi-v7a
+// (same code, same daemon, same features). Chaquopy only ships 32-bit Python up to 3.11, so moving
+// chaquopy's version past 3.11 would end the 32-bit APK.
+val omniAbis = (findProperty("omniAbis") as String?)?.split(',')?.map { it.trim() }?.filter { it.isNotEmpty() }
+    ?.takeIf { it.isNotEmpty() } ?: listOf("arm64-v8a", "x86_64")
+
 val omniKeystore = System.getenv("OMNI_SIGNING_KEYSTORE")?.takeIf { it.isNotBlank() }?.let { file(it) }?.takeIf { it.isFile }
 
 android {
@@ -25,7 +32,7 @@ android {
         // 0.5.0 -> 500 (0.4.0 was versionCode 6, so this keeps increasing)
         versionCode = nodeVersionParts[0] * 10000 + nodeVersionParts[1] * 100 + nodeVersionParts[2]
         versionName = nodeVersion
-        ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        ndk { abiFilters += omniAbis }
     }
 
     buildFeatures { buildConfig = true }   // BuildConfig.VERSION_NAME: the installed version the updater compares
