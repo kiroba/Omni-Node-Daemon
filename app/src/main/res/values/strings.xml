@@ -21,4 +21,8 @@
     <string name="update_key_title">Uninstall needed one more time</string>
     <string name="update_key_body">This Omni Node was built with an older signing key, so Android can\'t update it in place. Uninstall Omni Node, then install the new version from the release page. Uninstalling resets this phone\'s node key, peers and pairings. After that, updates install over the top.</string>
     <string name="update_release_page">Release page</string>
+
+    <!-- Bluetooth encounters (Node 0.6.6): Android-only, shown when the person turns "Meet people nearby"
+         on but declines the Nearby devices permission. -->
+    <string name="enc_ble_permission_off">Without the Nearby devices permission, you only meet people on the same Wi-Fi.</string>
 </resources>
