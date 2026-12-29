@@ -210,11 +210,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { os: windows-latest, platform: windows, asset: omni-node-windows-x64.zip }
-          - { os: ubuntu-latest, platform: linux, asset: omni-node-linux.tar.gz }
-          # macOS dropped for now (Nov 2 2026): its free runner sat queued 20+ min and would block an immutable release.
-          # - { os: macos-latest, platform: macos, asset: omni-node-macos.tar.gz }
+        # macOS (Apple Silicon) builds on branches and PRs only (Dec 29 2026, spec M1). Its free runner can sit
+        # queued 20+ min (Nov 2 2026), so tag builds leave it out and it never blocks an immutable release.
+        # Adding it to releases is slice M2, on Kiro's go.
+        include: ${{ fromJSON(startsWith(github.ref, 'refs/tags/') && '[{"os":"windows-latest","platform":"windows","asset":"omni-node-windows-x64.zip"},{"os":"ubuntu-latest","platform":"linux","asset":"omni-node-linux.tar.gz"}]' || '[{"os":"windows-latest","platform":"windows","asset":"omni-node-windows-x64.zip"},{"os":"ubuntu-latest","platform":"linux","asset":"omni-node-linux.tar.gz"},{"os":"macos-latest","platform":"macos","asset":"omni-node-macos.tar.gz"}]') }}
     name: desktop · ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
     steps:
