@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Builds the desktop Omni Node archive for one OS from a kiroba/Omni-Daemon checkout.
 
-    python scripts/package_desktop.py --daemon daemon --platform windows|linux|macos --out dist
+    python scripts/package_desktop.py --daemon daemon --platform windows|linux|linux-arm64|macos --out dist
 
 Same approach as The-Omniverse .github/workflows/omni-node-windows.yml (which built the Windows zip
 until Node 0.5.0): plain Python sources (the daemon, every omni_* module it imports, found by walking
@@ -10,7 +10,7 @@ omni_node_words) and a launcher. Needs Python 3.12 on the computer. Adds NODE_VE
 omni_node_version.py from this repo's single VERSION file, so the desktop shows the same Omni Node
 version as the APK.
 
-Output: dist/omni-node-windows-x64.zip, dist/omni-node-linux.tar.gz or dist/omni-node-macos.tar.gz.
+Output: dist/omni-node-windows-x64.zip, dist/omni-node-linux.tar.gz, dist/omni-node-linux-arm64.tar.gz or dist/omni-node-macos.tar.gz.
 """
 import argparse
 import ast
@@ -22,7 +22,8 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-ASSETS = {"windows": "omni-node-windows-x64.zip", "linux": "omni-node-linux.tar.gz", "macos": "omni-node-macos.tar.gz"}
+ASSETS = {"windows": "omni-node-windows-x64.zip", "linux": "omni-node-linux.tar.gz",
+          "linux-arm64": "omni-node-linux-arm64.tar.gz", "macos": "omni-node-macos.tar.gz"}
 # Scan a code (desktop camera QR, Node 0.6.1): offline, open source (Apache-2.0), exact pins.
 CAMERA_PKGS = "opencv-python-headless==4.10.0.84 numpy==2.1.3"
 # Show a code draws the QR (Node 0.6.2): pure-Python qrcode, offline, BSD, exact pin. Without it the code card
@@ -44,6 +45,7 @@ README_UNIX = (
     "It opens the same Omni Node screen as Android and starts the daemon.\n"
     "Turn on 'Start when I sign in' to run it at sign-in (no admin needed).\n")
 OS_HINT = {"linux": "Debian/Ubuntu: sudo apt install python3 python3-tk python3-cryptography",
+           "linux-arm64": "Raspberry Pi OS / Debian / Ubuntu (64-bit ARM): sudo apt install python3 python3-tk python3-cryptography",
            "macos": "The python.org installer for macOS includes Tk."}
 START_SH = """#!/bin/sh
 # Omni Node (desktop): installs the optional packages once, then opens the window.
@@ -109,7 +111,7 @@ def main(argv=None) -> int:
         sh.write_text(START_SH.replace("{cam}", CAMERA_PKGS).replace("{qr}", QR_PKGS), encoding="utf-8")
         sh.chmod(0o755)
         (stage / "README.txt").write_text(
-            README_UNIX.format(os="macOS" if a.platform == "macos" else "Linux", v=version, os_hint=OS_HINT[a.platform]),
+            README_UNIX.format(os={"macos": "macOS", "linux-arm64": "Linux (ARM64)"}.get(a.platform, "Linux"), v=version, os_hint=OS_HINT[a.platform]),
             encoding="utf-8")
     print("packaged:", " ".join(sorted(p.name for p in stage.iterdir())))
     return 0
