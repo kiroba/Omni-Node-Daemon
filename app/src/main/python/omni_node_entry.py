@@ -160,26 +160,52 @@ def words_json(files_dir: str) -> str:
 APK_RELEASES_URL = "https://api.github.com/repos/kiroba/Omni-Node-Daemon/releases?per_page=5"
 
 
-def pick_apk_release(releases, current: str) -> dict:
-    """Newest non-draft release (pre-releases count) that carries an .apk asset, compared with current.
-    A release without an APK (a desktop-only fix) is skipped, so the phone never offers what it can't install."""
+V7A_APK_MARK = "armeabi-v7a"          # the 32-bit APK's asset name carries this (omni-node-android-armeabi-v7a.apk)
+_32BIT_ABIS = {"armeabi-v7a", "armeabi"}
+
+
+def apk_wants_32bit(abis) -> bool:
+    """True when this APK is the 32-bit one (its ABIs, e.g. BuildConfig.OMNI_ABIS "armeabi-v7a").
+    Unknown or empty = the regular arm64-v8a/x86_64 APK, which is what every build before the ABI-aware picker was."""
+    names = [a.strip().lower() for a in str(abis or "").split(",") if a.strip()]
+    return bool(names) and all(a in _32BIT_ABIS for a in names)
+
+
+def apk_asset_for(assets, abis=""):
+    """The release asset this phone should install, or None. The 32-bit APK takes only an asset named
+    for armeabi-v7a; every other APK takes an .apk that is not the 32-bit one. Never the first .apk blindly:
+    an arm64 APK can't install on a 32-bit phone, and a 32-bit one would downgrade a 64-bit phone."""
+    apks = [a for a in (assets or []) if isinstance(a, dict)
+            and str(a.get("name") or "").lower().endswith(".apk") and a.get("browser_download_url")]
+    want32 = apk_wants_32bit(abis)
+    for a in apks:
+        if (V7A_APK_MARK in str(a.get("name") or "").lower()) == want32:
+            return a
+    return None
+
+
+def pick_apk_release(releases, current: str, abis: str = "") -> dict:
+    """Newest non-draft release (pre-releases count) that carries an .apk for this APK's ABIs, compared
+    with current. A release without one (a desktop-only fix, or for a 32-bit phone a release from before
+    the 32-bit APK was attached) is skipped, so the phone never offers what it can't install."""
     import omni_node_core as C
     best = None
     for r in releases if isinstance(releases, list) else []:
         if not isinstance(r, dict) or r.get("draft"):
             continue
         v = C.parse_version(str(r.get("tag_name") or ""))
-        apks = [a for a in (r.get("assets") or []) if isinstance(a, dict)
-                and str(a.get("name") or "").lower().endswith(".apk") and a.get("browser_download_url")]
-        if v and apks and (best is None or v > best[0]):
-            best = (v, r, apks[0])
+        a = apk_asset_for(r.get("assets"), abis)
+        if v and a and (best is None or v > best[0]):
+            best = (v, r, a)
+    abi_word = "armeabi-v7a" if apk_wants_32bit(abis) else "arm64-v8a,x86_64"
     if best is None:
-        return {"latest": "", "tag": "", "page_url": "", "apk_url": "", "apk_name": "", "size": 0, "newer": False}
+        return {"latest": "", "tag": "", "page_url": "", "apk_url": "", "apk_name": "", "size": 0,
+                "newer": False, "abis": abi_word}
     v, r, a = best
     cur = C.parse_version(current)
     return {"latest": ".".join(map(str, v)), "tag": r.get("tag_name") or "", "page_url": r.get("html_url") or "",
             "apk_url": a.get("browser_download_url") or "", "apk_name": a.get("name") or "",
-            "size": int(a.get("size") or 0), "newer": cur is None or v > cur}
+            "size": int(a.get("size") or 0), "newer": cur is None or v > cur, "abis": abi_word}
 
 
 def _fetch_releases(timeout: float = 8.0):
@@ -192,9 +218,9 @@ def _fetch_releases(timeout: float = 8.0):
         return json.loads(r.read() or b"[]")
 
 
-def apk_update_json(files_dir: str, current: str = "", env_json: str = "{}") -> str:
-    """{ok, newer, latest, tag, page_url, apk_url, apk_name, size, line} or {ok: false, error, line}.
-    current = the installed versionName (BuildConfig). The answer is also saved as the core's update
+def apk_update_json(files_dir: str, current: str = "", env_json: str = "{}", abis: str = "") -> str:
+    """{ok, newer, latest, tag, page_url, apk_url, apk_name, size, abis, line} or {ok: false, error, line}.
+    current = the installed versionName (BuildConfig); abis = this APK's ABIs (BuildConfig.OMNI_ABIS). The answer is also saved as the core's update
     state, so the Updates line and the "Get it" button on every screen agree with it. Never raises."""
     try:
         c = core(files_dir, env_json)
@@ -205,7 +231,7 @@ def apk_update_json(files_dir: str, current: str = "", env_json: str = "{}") -> 
         return json.dumps({"ok": False, "newer": False, "error": type(e).__name__, "line": type(e).__name__})
     current = (current or C.node_version()).strip()
     try:
-        info = pick_apk_release(_fetch_releases(), current)
+        info = pick_apk_release(_fetch_releases(), current, abis)
     except Exception as e:  # noqa: BLE001 - no network, GitHub down, rate limit, bad JSON
         reason = str(getattr(e, "reason", None) or getattr(e, "code", None) or type(e).__name__)[:80]
         return json.dumps({"ok": False, "newer": False, "error": reason, "line": W.update_failed(reason)})

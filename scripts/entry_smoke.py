@@ -71,6 +71,22 @@ rels = [
 u = e.pick_apk_release(rels, version)
 assert u["latest"] == "0.8.1" and u["newer"] and u["apk_url"] == "https://example/a.apk" and u["size"] == 123, u
 assert not e.pick_apk_release(rels, "0.8.1")["newer"] and not e.pick_apk_release([], version)["newer"]
+# ABI-aware picker: a release carrying both APKs gives each phone its own; a 32-bit phone skips releases
+# that only carry the arm64/x86_64 APK, and never the reverse. Asset order doesn't matter.
+both = [
+    {"tag_name": "v0.7.0-prealpha", "html_url": "https://example/r7", "assets": [
+        {"name": "omni-node-android-armeabi-v7a.apk", "size": 7, "browser_download_url": "https://example/v7a.apk"},
+        {"name": "app-debug.apk", "size": 64, "browser_download_url": "https://example/arm64.apk"}]},
+    {"tag_name": "v0.8.0-prealpha", "assets": [{"name": "app-debug.apk", "browser_download_url": "https://example/only64.apk"}]},
+]
+assert e.pick_apk_release(both, version, "arm64-v8a,x86_64")["apk_url"] == "https://example/only64.apk"
+assert e.pick_apk_release(both, version, "")["apk_url"] == "https://example/only64.apk"     # unknown = 64-bit
+w = e.pick_apk_release(both, version, "armeabi-v7a")
+assert w["latest"] == "0.7.0" and w["apk_url"] == "https://example/v7a.apk" and w["size"] == 7 and w["abis"] == "armeabi-v7a", w
+assert e.pick_apk_release(list(reversed(both[:1])), version, "arm64-v8a,x86_64")["apk_url"] == "https://example/arm64.apk"
+none32 = e.pick_apk_release(rels, "0.0.1", "armeabi-v7a")                              # old releases: no 32-bit APK
+assert not none32["newer"] and none32["apk_url"] == "", none32
+assert e.apk_wants_32bit("armeabi-v7a") and not e.apk_wants_32bit("arm64-v8a,x86_64") and not e.apk_wants_32bit("")
 rel_file = os.path.join(files, "releases.json")
 with open(rel_file, "w") as f:
     json.dump(rels, f)
@@ -79,6 +95,8 @@ u = json.loads(e.apk_update_json(files, version, env))
 assert u["ok"] and u["newer"] and "0.8.1" in u["line"], u
 st = json.loads(e.ui_state_json(files, env, False))
 assert st["update"]["newer"] and st["update"]["line"] == u["line"] and st["update"]["url"] == "https://example/r", st["update"]
+u32 = json.loads(e.apk_update_json(files, version, env, "armeabi-v7a"))
+assert u32["ok"] and not u32["newer"] and u32["abis"] == "armeabi-v7a", u32
 os.environ["OMNI_NODE_APK_UPDATE_URL"] = "http://127.0.0.1:9/nothing"
 u = json.loads(e.apk_update_json(files, version, env))
 assert not u["ok"] and not u["newer"] and u["line"], u                  # plain message, no exception

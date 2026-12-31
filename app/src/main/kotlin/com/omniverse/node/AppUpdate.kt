@@ -15,8 +15,8 @@ import java.security.MessageDigest
 
 /**
  * In-app update (Android only). Which release is newest, and every word about it, comes from the shared
- * core through omni_node_entry.apk_update_json (newest release with an .apk asset vs. BuildConfig's
- * versionName). This file does the Android part: download the APK into the app cache, check it is an
+ * core through omni_node_entry.apk_update_json (newest release with an .apk asset for this APK's ABIs,
+ * BuildConfig.OMNI_ABIS, vs. BuildConfig's versionName). This file does the Android part: download the APK into the app cache, check it is an
  * Omni Node signed with the same key as this one, and hand it to the system installer through a
  * FileProvider. Nothing installs without the person tapping Install in Android's own screen.
  *
@@ -27,7 +27,7 @@ object AppUpdate {
 
     /** {ok, newer, latest, tag, page_url, apk_url, apk_name, size, line} or {ok: false, error, line}. Never throws. */
     fun check(c: Context): JSONObject = try {
-        NodeCore.apkUpdate(c, BuildConfig.VERSION_NAME)
+        NodeCore.apkUpdate(c, BuildConfig.VERSION_NAME, BuildConfig.OMNI_ABIS)
     } catch (t: Throwable) {
         JSONObject().put("ok", false).put("newer", false).put("error", t.javaClass.simpleName).put("line", t.javaClass.simpleName)
     }
