@@ -214,7 +214,9 @@ jobs:
         # macOS (Apple Silicon) builds on branches and PRs only (Dec 29 2026, spec M1). Its free runner can sit
         # queued 20+ min (Nov 2 2026), so tag builds leave it out and it never blocks an immutable release.
         # Adding it to releases is slice M2, on Kiro's go.
-        include: ${{ fromJSON(startsWith(github.ref, 'refs/tags/') && '[{"os":"windows-latest","platform":"windows","asset":"omni-node-windows-x64.zip"},{"os":"ubuntu-latest","platform":"linux","asset":"omni-node-linux.tar.gz"}]' || '[{"os":"windows-latest","platform":"windows","asset":"omni-node-windows-x64.zip"},{"os":"ubuntu-latest","platform":"linux","asset":"omni-node-linux.tar.gz"},{"os":"macos-latest","platform":"macos","asset":"omni-node-macos.tar.gz"}]') }}
+        # Linux ARM64 (ubuntu-24.04-arm, e.g. Raspberry Pi 4/5 and ARM servers) builds on branches only too
+        # (Dec 31 2026, spec L1). Same Python sources; adding omni-node-linux-arm64.tar.gz to releases is on Kiro's go.
+        include: ${{ fromJSON(startsWith(github.ref, 'refs/tags/') && '[{"os":"windows-latest","platform":"windows","asset":"omni-node-windows-x64.zip"},{"os":"ubuntu-latest","platform":"linux","asset":"omni-node-linux.tar.gz"}]' || '[{"os":"windows-latest","platform":"windows","asset":"omni-node-windows-x64.zip"},{"os":"ubuntu-latest","platform":"linux","asset":"omni-node-linux.tar.gz"},{"os":"ubuntu-24.04-arm","platform":"linux-arm64","asset":"omni-node-linux-arm64.tar.gz"},{"os":"macos-latest","platform":"macos","asset":"omni-node-macos.tar.gz"}]') }}
     name: desktop · ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
     steps:
@@ -254,7 +256,7 @@ jobs:
           if [ "$ok" != 1 ]; then kill $PID 2>/dev/null || true; tail -n 40 d.log d.err; echo "::error::packaged daemon did not start"; exit 1; fi
           python - <<'PY'
           import json, omni_node_core as C
-          core = C.NodeCore(env={"platform": "${{ matrix.platform }}", "autostart_available": True})
+          core = C.NodeCore(env={"platform": "${{ matrix.platform }}".split("-")[0], "autostart_available": True})
           core.refresh()
           st = core.ui_state()
           print("core:", st["status"]["line"], "|", st["version_line"])
