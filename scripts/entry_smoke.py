@@ -150,6 +150,14 @@ assert e.intro_answer(200, {"close": True, "reason": "unpaired"})["close"]
 assert e.intro_answer(200, {"sid": "s", "msg": "zz"})["close"]                        # malformed answer
 ok = e.intro_answer(200, {"sid": "s", "msg": "ab" * 18, "done": False})
 assert ok["ok"] and not ok["close"] and ok["msg"] == "ab" * 18, ok
+# 0.6.9: a finished exchange is not a refusal, even from a daemon (8.36.0-8.36.2) that also set close=true;
+# M5 still goes out and "met" is counted. A real refusal (reason given) still closes.
+fin = e.intro_answer(200, {"sid": "s", "msg": "cd" * 40, "done": True, "close": True, "met": True})
+assert fin["ok"] and fin["done"] and fin["met"] and not fin["close"] and fin["msg"] == "cd" * 40, fin
+fin = e.intro_answer(200, {"sid": "s", "msg": "cd" * 40, "done": True, "close": False, "met": True})
+assert fin["ok"] and fin["done"] and fin["met"] and not fin["close"], fin
+assert e.intro_answer(200, {"close": True, "done": False, "msg": "", "sid": "", "reason": "bad server proof"})["close"]
+assert e.intro_answer(200, {"close": True, "done": True, "reason": "x"})["close"]
 assert json.loads(e.ble_intro_json(files, json.dumps({"role": "nobody"})))["close"]
 assert e.aware_info_from_daemon(404, {})["reason"] == "daemon_too_old"
 assert not e.aware_info_from_daemon(200, {"enabled": True, "token_hex": "ab" * 32})["on"]   # a key: refused

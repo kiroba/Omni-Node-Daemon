@@ -407,7 +407,13 @@ INTRO_MSG_MAX_HEX = 4096
 
 def intro_answer(code: int, body) -> dict:
     """Normalises the daemon's answer for NodeRadio: {ok, sid, msg (hex), done, close, met, status}.
-    Anything but a well-formed 200 closes the link (an older daemon answers 404: no introductions)."""
+    Anything but a well-formed 200 closes the link (an older daemon answers 404: no introductions).
+    0.6.9: a finished exchange (done=true) is never a refusal. Daemons 8.36.0-8.36.2 also set close=true on
+    the last step; read as a refusal, that dropped M5 (the server phone's introduction) and logged
+    client_refused (http_200) - the Dec 27 Verde + Samsung test. done wins over close; the message still goes."""
+    if code == 200 and isinstance(body, dict) and body.get("done") is True and body.get("close") \
+            and "reason" not in body:
+        body = dict(body, close=False)
     if code != 200 or not isinstance(body, dict) or body.get("close"):
         return {"ok": False, "sid": "", "msg": "", "done": False, "close": True, "met": False, "status": code,
                 "reason": str((body if isinstance(body, dict) else {}).get("reason") or

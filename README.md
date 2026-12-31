@@ -90,6 +90,13 @@ proven phone → desktop; phone inbound still 0 events).
   any data path, and there is no publish with no pairing. Logic in `omni_node_entry.py` (`ble_intro_json`,
   `aware_token_json`, `aware_resolve_json`). Daemon docs: `Admin/docs/BLE_DISCOVERY.md`.
 
+- **Meets between paired phones (0.6.9, needs daemon v8.36.3 `encounters_introduced`):** a finished GATT
+  introduction (`done`) is no longer read as a refusal. Daemons 8.36.0-8.36.2 also sent `close` on the last
+  step, so the connecting phone dropped its final message and logged `client_refused (http_200)`, and the other
+  phone never got its introduction (Dec 27 Verde + Samsung test). "People you met" now also lists paired phones
+  met over Bluetooth, and with pairings but no meeting yet it says what still has to happen. A QR pairing alone
+  is not listed as a meeting. Logic in `omni_node_entry.py` (`intro_answer`); daemon docs: `Admin/docs/ENCOUNTERS.md`.
+
 - **Per-pairing Wi-Fi Aware passphrase (0.6.8, needs daemon v8.36.1 `aware_psk`):** the Aware data path no
   longer uses one app-wide passphrase (anyone with the APK could join it). Each data path gets a passphrase the
   daemon derives from that pairing's key and both peers' rotating Aware tokens (`HKDF ... "OMNI_AWARE_PSK_V1"`),
