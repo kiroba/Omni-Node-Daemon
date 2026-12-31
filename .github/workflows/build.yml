@@ -140,8 +140,9 @@ jobs:
   apk-armeabi-v7a:
     # The same app for 32-bit ARM phones (e.g. MediaTek MT6739 test phones that can't install the arm64 APK).
     # Same code, same pinned daemon, same signing key and versionCode as app-debug.apk; only the ABI differs.
-    # Uploaded as its own artifact. Not attached to releases yet: the in-app updater takes the first .apk
-    # asset of a release, so a second APK there needs an ABI-aware picker first.
+    # Uploaded as its own artifact and attached to releases next to app-debug.apk. The in-app updater is
+    # ABI-aware (omni_node_entry.pick_apk_release + BuildConfig.OMNI_ABIS): this APK picks only
+    # the asset named for armeabi-v7a, the arm64/x86_64 APK only the other one.
     needs: [resolve, entry-smoke, parity]
     runs-on: ubuntu-latest
     steps:
@@ -276,7 +277,7 @@ jobs:
   publish:
     # Tags only. Releases are immutable: check the whole asset set first, then publish once.
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [resolve, apk, desktop]
+    needs: [resolve, apk, apk-armeabi-v7a, desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -288,7 +289,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir dist
-          for f in app-debug.apk omni-node-windows-x64.zip omni-node-linux.tar.gz; do
+          for f in app-debug.apk omni-node-android-armeabi-v7a.apk omni-node-windows-x64.zip omni-node-linux.tar.gz; do
             p="$(find artifacts -name "$f" -type f | head -n1)"
             [ -n "$p" ] || { echo "::error::missing $f: not publishing"; exit 1; }
             cp "$p" dist/
@@ -302,14 +303,18 @@ jobs:
         with:
           prerelease: true
           fail_on_unmatched_files: true
+          # app-debug.apk stays the FIRST asset: Omni Node 0.6.8 and older take the first .apk they see,
+          # and those are arm64/x86_64 phones (the 32-bit APK was never released before this).
           files: |
             dist/app-debug.apk
+            dist/omni-node-android-armeabi-v7a.apk
             dist/omni-node-windows-x64.zip
             dist/omni-node-linux.tar.gz
           body: |
             Pre-alpha test build of **Omni Node ${{ needs.resolve.outputs.version }}**: one app on every platform, built from one shared core (Omni-Daemon `${{ needs.resolve.outputs.daemon_sha }}`).
 
             - **Android**: `app-debug.apk` (arm64 + x86_64). Signed with the stable Omni Node key since 0.5.1 (when the repo's signing secrets are set), so Updates > Get it in the app installs it over the old one. Coming from 0.5.0 or older (a per-build debug key), uninstall once first.
+            - **Android, 32-bit phones**: `omni-node-android-armeabi-v7a.apk` (armeabi-v7a only). Same code, key and version; Updates > Get it in this APK picks this file again.
             - **Windows**: `omni-node-windows-x64.zip`. Needs Python 3.12; double-click `Start Omni Node.cmd`.
             - **Linux**: `omni-node-linux.tar.gz`. (macOS: run from source for now.) Needs Python 3.12 with Tk; run `./start-omni-node.sh`.
 

@@ -33,6 +33,9 @@ android {
         versionCode = nodeVersionParts[0] * 10000 + nodeVersionParts[1] * 100 + nodeVersionParts[2]
         versionName = nodeVersion
         ndk { abiFilters += omniAbis }
+        // Which APK this is, so the in-app update picks the release asset for the same ABIs
+        // (omni_node_entry.pick_apk_release): "armeabi-v7a" for the 32-bit APK, else "arm64-v8a,x86_64".
+        buildConfigField("String", "OMNI_ABIS", "\"${omniAbis.joinToString(",")}\"")
     }
 
     buildFeatures { buildConfig = true }   // BuildConfig.VERSION_NAME: the installed version the updater compares
