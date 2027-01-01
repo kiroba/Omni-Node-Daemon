@@ -60,6 +60,12 @@ r = json.loads(e.do_json(files, "pair_offer", "{}", env))
 assert r["ok"], r
 offer = json.loads(e.ui_state_json(files, env, False))["pairing"]["offer"]
 assert offer and offer["payload"].startswith("omni://pair?p="), offer
+# 0.6.9 / daemon 8.37.0 invitation v2: the QR the app draws carries no mesh key.
+import base64  # noqa: E402
+_p = offer["payload"][len("omni://pair?p="):]
+_qr = json.loads(base64.urlsafe_b64decode(_p + "=" * (-len(_p) % 4)))
+assert _qr.get("v") == 2 and "mk" not in _qr and set(_qr) == {"v", "pk", "s", "c", "a", "n"}, sorted(_qr)
+print("pair QR: invitation v2, no mesh key")
 # In-app update (Android): newest release WITH an .apk wins; a desktop-only newer release is skipped.
 rels = [
     {"tag_name": "v9.9.9-prealpha", "draft": True, "assets": [{"name": "app-debug.apk", "browser_download_url": "x"}]},

@@ -90,6 +90,12 @@ proven phone → desktop; phone inbound still 0 events).
   any data path, and there is no publish with no pairing. Logic in `omni_node_entry.py` (`ble_intro_json`,
   `aware_token_json`, `aware_resolve_json`). Daemon docs: `Admin/docs/BLE_DISCOVERY.md`.
 
+- **Invitation v2 (0.6.10, needs daemon v8.37.0 `pair_invite_v2`):** the pairing QR no longer carries the
+  pairing's secret mesh key. It carries a one-time offer secret that only authenticates the exchange; the mesh
+  key is made on the showing device and handed over sealed inside the authenticated exchange. No app code
+  change: the app draws and scans whatever the daemon offers. A v1 QR shown by an older Node still scans; an
+  older Node scanning a v2 QR refuses it, so type the 6-digit code there. `entry_smoke.py` asserts the drawn
+  QR has no `mk`. Daemon docs: `Admin/docs/QUIET_MESH.md`.
 - **Meets between paired phones (0.6.9, needs daemon v8.36.3 `encounters_introduced`):** a finished GATT
   introduction (`done`) is no longer read as a refusal. Daemons 8.36.0-8.36.2 also sent `close` on the last
   step, so the connecting phone dropped its final message and logged `client_refused (http_200)`, and the other
